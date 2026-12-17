@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/camguard-core",
+    "crates/camguard-ml",
+    "crates/camguard-app",
+]
+default-members = ["crates/camguard-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Internal crates
+camguard-core = { path = "crates/camguard-core" }
+camguard-ml = { path = "crates/camguard-ml" }
+
+# Core / utility (Phase 1)
+anyhow = "1.0.105"
+thiserror = "2.0.21"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+crossbeam-channel = "0.5.17"
+parking_lot = "0.12.5"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+sysinfo = { version = "0.38.4", default-features = false, features = ["system"] }
+
+# Capture & UI (Phase 1)
+nokhwa = { version = "0.10.11", features = ["input-native", "decoding"] }
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "wayland", "x11"] }
+egui = "0.33.3"
+raw-window-handle = "0.6.2"
+tray-icon = "0.21.3"
+global-hotkey = "0.7.0"
+
+# Platform virtual-camera / window / tray integration (Phase 1)
+windows-sys = { version = "0.60.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
+v4l = "0.14.0"
+libc = "0.2"
+gtk = "0.18.2"
+
+# Image processing, ML & model downloader (Phases 2-3; optional/unused in Phase 1 default build)
+image = { version = "0.25.10", default-features = false }
+imageproc = "0.27.0"
+fast_image_resize = "6.2.0"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs"] }
+ureq = "3.6.0"
+sha2 = "0.11.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

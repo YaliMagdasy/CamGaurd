@@ -1,0 +1,69 @@
+# CamGuard
+
+**CamGuard** is a lightweight, cross-platform (Windows & Linux), open-source desktop application written in **Rust** that acts as a real-time **Anti-Side-Channel Privacy Virtual Camera** between your physical webcam and video conferencing apps (Zoom, Google Meet, Microsoft Teams, OBS).
+
+Unlike fragile adversarial pixel noise (which H.264/VP9/AV1 video compression strips away), CamGuard uses compression-resilient countermeasures: localized spatial masking/blur, specular glare clamping, and ROI temporal decimation.
+
+## Roadmap Status
+- [x] **Phase 1 — Project Scaffold & Passthrough:** Workspace crates, pre-allocated 720p30 capture/output loop (with synthetic test-pattern fallback), Windows OBS Virtual Camera shared-memory sink & Linux `v4l2loopback` sink, `egui` control panel, system tray, global pause hotkey (`Ctrl+Shift+P`), and `config.toml` persistence.
+- [ ] **Phase 2 — Inference Engine & Face Pipeline:** `ort` async worker, automated quantized ONNX model downloader, Reflection Suppression, Eye/Gaze Anti-Inference, and Silent Lip-Reading Defense.
+- [ ] **Phase 3 — Hands, Pen, Text & Screens Pipeline:** Palm/hand landmarks, YOLOX-S object detection, PP-OCR text detection, and selective background screen/whiteboard masking.
+- [ ] **Phase 4 — Optimization & Packaging:** Hot-loop SIMD/CPU tuning, memory profiling, and release packaging.
+
+## Architecture Overview
+
+```text
++-----------------------------------------------------------------------------+
+| Thread 1: Real-Time Loop (30 FPS, zero per-frame allocations)               |
+|  Physical Webcam (nokhwa) / Test Pattern                                    |
+|       │  RGB24 (PreallocatedFrame)                                          |
+|       ▼                                                                     |
+|  DefensePipeline (instant raw passthrough when paused)                      |
+|       ├─► Windows: OBS Virtual Camera Shared Memory ("OBSVirtualCamVideo")  |
+|       ├─► Linux:   v4l2loopback (/dev/video10, YUYV)                        |
+|       └─► PreviewSlot (try_lock, active only when UI preview is expanded)   |
++-----------------------------------------------------------------------------+
+        ▲ latest tracked ROIs (lock-free snapshot, Phases 2-3)
++-----------------------------------------------------------------------------+
+| Thread 2: Async ML Worker (camguard-ml, Phases 2-3)                         |
+|  Downscaled frames (stride 2..6 by preset) -> ONNX Runtime -> ROI Smoother  |
++-----------------------------------------------------------------------------+
+        ▲ commands / telemetry
++-----------------------------------------------------------------------------+
+| UI & OS Integration: eframe/egui popover + tray-icon + global-hotkey        |
++-----------------------------------------------------------------------------+
+```
+
+## Setup & Prerequisites
+
+### Windows
+- **Virtual Camera Driver:** Install [OBS Studio](https://obsproject.com/) (its built-in DirectShow Virtual Camera filter `OBSVirtualCamVideo` is used directly without needing OBS open). If OBS Virtual Camera is not installed, CamGuard runs cleanly in **Preview Only** mode.
+- **Rust Toolchain:** Rust `1.92.0+` (`stable-x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools.
+
+### Linux
+- **Virtual Camera Driver (`v4l2loopback`):**
+  ```bash
+  sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="CamGuard" exclusive_caps=1
+  ```
+- **System Libraries (Debian/Ubuntu):**
+  ```bash
+  sudo apt-get install libv4l-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libclang-dev
+  ```
+
+## Building & Running
+
+```bash
+# Build and run the GUI control panel
+cargo run -p camguard-app
+
+# Force the synthetic 720p color-bar source (useful without a physical webcam)
+cargo run -p camguard-app -- --test-pattern
+
+# Headless smoke test (15 frames, prints telemetry summary and exits)
+cargo run -p camguard-app -- --test-pattern --headless-frames 15
+```
+
+See [config.example.toml](config.example.toml) for all configuration options.
+
+## License
+Dual-licensed under **MIT OR Apache-2.0**.

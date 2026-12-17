@@ -1,0 +1,37 @@
+[package]
+name = "camguard-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "camguard"
+path = "src/main.rs"
+
+[dependencies]
+camguard-core.workspace = true
+camguard-ml.workspace = true
+
+anyhow.workspace = true
+thiserror.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+sysinfo.workspace = true
+
+nokhwa.workspace = true
+eframe.workspace = true
+egui.workspace = true
+raw-window-handle.workspace = true
+tray-icon.workspace = true
+global-hotkey.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+v4l.workspace = true
+libc.workspace = true
+gtk.workspace = true

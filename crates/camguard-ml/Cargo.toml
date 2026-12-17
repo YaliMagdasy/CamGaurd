@@ -1,0 +1,23 @@
+[package]
+name = "camguard-ml"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ort-cpu = ["dep:ort"]
+directml = ["ort-cpu", "ort/directml"]
+cuda = ["ort-cpu", "ort/cuda"]
+downloader = ["dep:ureq", "dep:sha2"]
+
+[dependencies]
+camguard-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+
+ort = { workspace = true, optional = true }
+ureq = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }

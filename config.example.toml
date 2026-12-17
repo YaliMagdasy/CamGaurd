@@ -1,0 +1,49 @@
+# CamGuard configuration example
+# Copy to `config.toml` or let CamGuard create it automatically on first change.
+
+paused = false
+# Options: "eco" | "balanced" | "max_privacy"
+preset = "balanced"
+
+[camera]
+# "auto", "test_pattern", or "index:0", "index:1", ...
+source = "auto"
+width = 1280
+height = 720
+fps = 30
+
+[output]
+linux_device = "/dev/video10"
+enabled = true
+
+[defenses.reflection]
+enabled = true
+# Options: "low" | "medium" | "high"
+intensity = "medium"
+
+[defenses.eye_gaze]
+enabled = true
+intensity = "medium"
+
+[defenses.hands_keyboard]
+enabled = true
+intensity = "medium"
+
+[defenses.text_pen]
+enabled = true
+intensity = "medium"
+
+[defenses.lip_reading]
+enabled = false
+intensity = "medium"
+
+[defenses.screens]
+enabled = true
+intensity = "medium"
+
+[ui]
+start_minimized = false
+debug_overlay = false
+
+[hotkey]
+toggle_pause = "Ctrl+Shift+P"
