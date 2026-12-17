@@ -15,9 +15,6 @@ use camguard_core::color;
 
 use crate::output::{SinkError, VirtualCamSink};
 
-const OBS_QUEUE_NAME: &str = "OBSVirtualCamVideo";
-const OBS_VCAM_CLSID_SUBKEY: &str = "CLSID\\{A3FCE0F5-3493-419F-958A-ABA1250EC20B}";
-
 const FRAME_HEADER_SIZE: usize = 32;
 const ALIGN: usize = 32;
 const NUM_SLOTS: usize = 3;
@@ -26,7 +23,37 @@ const STATE_STARTING: u32 = 1;
 const STATE_READY: u32 = 2;
 const STATE_STOPPING: u32 = 3;
 
-/// Exact C-ABI header matching `obs-studio/plugins/win-dshow/shared-memory-queue.c`.
+/// Supported Windows shared-memory virtual camera DirectShow drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinVirtualCamKind {
+    CamGuard,
+    Obs,
+}
+
+impl WinVirtualCamKind {
+    pub fn queue_name(self) -> &'static str {
+        match self {
+            WinVirtualCamKind::CamGuard => "CamGuardVirtualCamVideo",
+            WinVirtualCamKind::Obs => "OBSVirtualCamVideo",
+        }
+    }
+
+    pub fn clsid_subkey(self) -> &'static str {
+        match self {
+            WinVirtualCamKind::CamGuard => "CLSID\\{C4A9D510-7B2E-4F8C-9E31-8A4B6C2D0F10}",
+            WinVirtualCamKind::Obs => "CLSID\\{A3FCE0F5-3493-419F-958A-ABA1250EC20B}",
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            WinVirtualCamKind::CamGuard => "CamGuard Virtual Camera",
+            WinVirtualCamKind::Obs => "OBS Virtual Camera",
+        }
+    }
+}
+
+/// Exact C-ABI header matching `camguard-vcam` and `obs-studio/plugins/win-dshow/shared-memory-queue.c`.
 #[repr(C)]
 struct QueueHeader {
     write_idx: AtomicU32,
@@ -49,9 +76,9 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Check whether OBS Virtual Camera's DirectShow filter CLSID is registered on Windows.
-pub fn is_obs_vcam_registered() -> bool {
-    let subkey = to_wide_null(OBS_VCAM_CLSID_SUBKEY);
+/// Check whether a DirectShow virtual camera filter CLSID is registered on Windows.
+pub fn is_registered(kind: WinVirtualCamKind) -> bool {
+    let subkey = to_wide_null(kind.clsid_subkey());
     let mut key: HKEY = null_mut();
     let status = unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, subkey.as_ptr(), 0, KEY_READ, &mut key) };
     if status == ERROR_SUCCESS {
@@ -64,8 +91,9 @@ pub fn is_obs_vcam_registered() -> bool {
     }
 }
 
-/// Native Windows virtual camera sink writing NV12 frames into OBS Studio's shared-memory queue.
-pub struct ObsVirtualCamSink {
+/// Native Windows virtual camera sink writing NV12 frames into a DirectShow shared-memory queue.
+pub struct WinSharedMemSink {
+    kind: WinVirtualCamKind,
     handle: HANDLE,
     view: *mut c_void,
     offsets: [usize; NUM_SLOTS],
@@ -73,14 +101,15 @@ pub struct ObsVirtualCamSink {
     height: u32,
 }
 
-unsafe impl Send for ObsVirtualCamSink {}
+unsafe impl Send for WinSharedMemSink {}
 
-impl ObsVirtualCamSink {
-    pub fn open(width: u32, height: u32, fps: u32) -> Result<Self, SinkError> {
-        Self::open_named(OBS_QUEUE_NAME, width, height, fps, true)
+impl WinSharedMemSink {
+    pub fn open(kind: WinVirtualCamKind, width: u32, height: u32, fps: u32) -> Result<Self, SinkError> {
+        Self::open_named(kind, kind.queue_name(), width, height, fps, true)
     }
 
     pub fn open_named(
+        kind: WinVirtualCamKind,
         name: &str,
         width: u32,
         height: u32,
@@ -89,14 +118,15 @@ impl ObsVirtualCamSink {
     ) -> Result<Self, SinkError> {
         if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(SinkError::InvalidDimensions(format!(
-                "OBS NV12 queue requires non-zero even dimensions, got {width}x{height}"
+                "NV12 queue requires non-zero even dimensions, got {width}x{height}"
             )));
         }
 
-        if check_driver && !is_obs_vcam_registered() {
-            return Err(SinkError::DriverNotInstalled(
-                "OBS Virtual Camera CLSID not found in registry".to_owned(),
-            ));
+        if check_driver && !is_registered(kind) {
+            return Err(SinkError::DriverNotInstalled(format!(
+                "{} CLSID not found in registry",
+                kind.display_name()
+            )));
         }
 
         let wide_name = to_wide_null(name);
@@ -160,6 +190,7 @@ impl ObsVirtualCamSink {
         }
 
         Ok(Self {
+            kind,
             handle,
             view,
             offsets,
@@ -169,7 +200,7 @@ impl ObsVirtualCamSink {
     }
 }
 
-impl Drop for ObsVirtualCamSink {
+impl Drop for WinSharedMemSink {
     fn drop(&mut self) {
         unsafe {
             let header = &*(self.view as *const QueueHeader);
@@ -180,9 +211,9 @@ impl Drop for ObsVirtualCamSink {
     }
 }
 
-impl VirtualCamSink for ObsVirtualCamSink {
+impl VirtualCamSink for WinSharedMemSink {
     fn name(&self) -> &str {
-        "OBS Virtual Camera"
+        self.kind.display_name()
     }
 
     fn is_connected(&self) -> bool {
@@ -214,7 +245,6 @@ impl VirtualCamSink for ObsVirtualCamSink {
             let idx = (inc as usize) % NUM_SLOTS;
             let slot_base = (self.view as *mut u8).add(self.offsets[idx]);
 
-            // Slot offset is 32-byte aligned, so u64 timestamp write is naturally aligned.
             std::ptr::write(slot_base as *mut u64, timestamp_ns);
 
             let y_dst = std::slice::from_raw_parts_mut(slot_base.add(FRAME_HEADER_SIZE), y_len);
@@ -247,7 +277,9 @@ mod tests {
     #[test]
     fn shared_memory_round_trip_nv12_white_frame() {
         let name = format!("Local\\CamGuardTestQueue_{}", std::process::id());
-        let mut sink = ObsVirtualCamSink::open_named(&name, 4, 4, 30, false).unwrap();
+        let mut sink =
+            WinSharedMemSink::open_named(WinVirtualCamKind::CamGuard, &name, 4, 4, 30, false)
+                .unwrap();
 
         let white = vec![255u8; 4 * 4 * 3];
         sink.write_frame_rgb(&white, 4, 4, 123_456).unwrap();

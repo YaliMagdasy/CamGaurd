@@ -1,8 +1,10 @@
 pub mod null_sink;
-#[cfg(target_os = "windows")]
-pub mod obs_win;
 #[cfg(target_os = "linux")]
 pub mod v4l2_linux;
+#[cfg(target_os = "windows")]
+pub mod vcam_reg;
+#[cfg(target_os = "windows")]
+pub mod win_shm;
 
 use thiserror::Error;
 
@@ -53,22 +55,39 @@ pub fn open_output_sink(
 
     #[cfg(target_os = "windows")]
     {
-        match obs_win::ObsVirtualCamSink::open(width, height, fps) {
-            Ok(sink) => (Box::new(sink), None),
-            Err(err) => {
-                let hint = match &err {
-                    SinkError::DriverNotInstalled(_) => {
-                        "OBS Virtual Camera not detected — install OBS Studio to enable output (preview-only mode)".to_owned()
-                    }
-                    SinkError::AlreadyInUse(_) => {
-                        "OBS Virtual Camera is currently in use by another app (preview-only mode)".to_owned()
-                    }
-                    _ => format!("OBS Virtual Camera unavailable ({err}) — preview-only mode"),
-                };
+        use win_shm::{WinSharedMemSink, WinVirtualCamKind};
+
+        match WinSharedMemSink::open(WinVirtualCamKind::CamGuard, width, height, fps) {
+            Ok(sink) => return (Box::new(sink), None),
+            Err(SinkError::AlreadyInUse(_)) => {
+                let hint =
+                    "CamGuard Virtual Camera is already in use by another instance (preview-only mode)"
+                        .to_owned();
                 tracing::warn!("{hint}");
-                (Box::new(null_sink::NullSink), Some(hint))
+                return (Box::new(null_sink::NullSink), Some(hint));
+            }
+            Err(SinkError::DriverNotInstalled(_)) => {
+                // Fall back seamlessly to OBS Virtual Camera if the user already has OBS installed.
+                if let Ok(obs_sink) = WinSharedMemSink::open(WinVirtualCamKind::Obs, width, height, fps)
+                {
+                    return (
+                        Box::new(obs_sink),
+                        Some("Using OBS Virtual Camera fallback (click 'Install Driver' for standalone CamGuard output)".to_owned()),
+                    );
+                }
+            }
+            Err(err) => {
+                let hint = format!("CamGuard Virtual Camera unavailable ({err}) — preview-only mode");
+                tracing::warn!("{hint}");
+                return (Box::new(null_sink::NullSink), Some(hint));
             }
         }
+
+        let hint =
+            "CamGuard Virtual Camera not installed — click 'Install Driver' below (no OBS needed)"
+                .to_owned();
+        tracing::warn!("{hint}");
+        (Box::new(null_sink::NullSink), Some(hint))
     }
 
     #[cfg(target_os = "linux")]
@@ -89,7 +108,7 @@ pub fn open_output_sink(
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        let _ = fps;
+        let _ = (width, height, fps);
         (
             Box::new(null_sink::NullSink),
             Some("Virtual camera output is only supported on Windows and Linux".to_owned()),

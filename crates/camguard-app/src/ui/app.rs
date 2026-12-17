@@ -53,6 +53,12 @@ pub struct CamGuardApp {
     cpu_pct: f32,
     ram_mb: u64,
     status_toast: Option<String>,
+    #[cfg(target_os = "windows")]
+    camguard_vcam_installed: bool,
+    #[cfg(target_os = "windows")]
+    vcam_busy: bool,
+    #[cfg(target_os = "windows")]
+    vcam_action_rx: Option<Receiver<Result<String, String>>>,
 }
 
 impl CamGuardApp {
@@ -145,6 +151,14 @@ impl CamGuardApp {
             cpu_pct: 0.0,
             ram_mb: 0,
             status_toast: None,
+            #[cfg(target_os = "windows")]
+            camguard_vcam_installed: crate::output::win_shm::is_registered(
+                crate::output::win_shm::WinVirtualCamKind::CamGuard,
+            ),
+            #[cfg(target_os = "windows")]
+            vcam_busy: false,
+            #[cfg(target_os = "windows")]
+            vcam_action_rx: None,
         }
     }
 
@@ -232,6 +246,86 @@ impl CamGuardApp {
             }
         }
     }
+
+    #[cfg(target_os = "windows")]
+    fn poll_vcam_action(&mut self) {
+        let Some(rx) = &self.vcam_action_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.vcam_busy = false;
+                self.vcam_action_rx = None;
+                self.status_toast = Some(msg);
+                self.camguard_vcam_installed = crate::output::win_shm::is_registered(
+                    crate::output::win_shm::WinVirtualCamKind::CamGuard,
+                );
+                self.runtime.send(RuntimeCommand::ReconnectSink);
+            }
+            Ok(Err(err)) => {
+                self.vcam_busy = false;
+                self.vcam_action_rx = None;
+                self.status_toast = Some(err);
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => {}
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.vcam_busy = false;
+                self.vcam_action_rx = None;
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn render_vcam_driver_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let installed = self.camguard_vcam_installed;
+        let label = if self.vcam_busy {
+            "Working..."
+        } else if installed {
+            "Uninstall Driver"
+        } else {
+            "Install Driver"
+        };
+
+        let btn = if !installed && !self.vcam_busy {
+            egui::Button::new(
+                egui::RichText::new(label)
+                    .small()
+                    .color(egui::Color32::from_rgb(236, 253, 245)),
+            )
+            .fill(egui::Color32::from_rgb(6, 95, 70))
+        } else {
+            egui::Button::new(egui::RichText::new(label).small())
+        };
+
+        if ui.add_enabled(!self.vcam_busy, btn).clicked() {
+            let Some(dll) = crate::output::vcam_reg::find_vcam_dll() else {
+                self.status_toast = Some(
+                    "camguard_vcam.dll not found next to camguard.exe".to_owned(),
+                );
+                return;
+            };
+            self.vcam_busy = true;
+            self.status_toast = None;
+            let (tx, rx) = unbounded();
+            self.vcam_action_rx = Some(rx);
+            let ctx_clone = ctx.clone();
+
+            thread::Builder::new()
+                .name("camguard-vcam-reg".to_owned())
+                .spawn(move || {
+                    let res = if installed {
+                        crate::output::vcam_reg::uninstall_vcam_elevated(&dll)
+                            .map(|()| "CamGuard Virtual Camera driver uninstalled.".to_owned())
+                    } else {
+                        crate::output::vcam_reg::install_vcam_elevated(&dll)
+                            .map(|()| "CamGuard Virtual Camera driver installed.".to_owned())
+                    };
+                    let _ = tx.send(res);
+                    ctx_clone.request_repaint();
+                })
+                .ok();
+        }
+    }
 }
 
 impl eframe::App for CamGuardApp {
@@ -245,6 +339,9 @@ impl eframe::App for CamGuardApp {
                 }
             }
         }
+
+        #[cfg(target_os = "windows")]
+        self.poll_vcam_action();
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.should_quit.load(Ordering::SeqCst)
         {
@@ -518,8 +615,17 @@ impl eframe::App for CamGuardApp {
                         ui.label(egui::RichText::new(&snap.sink_label).color(color));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("Retry").clicked() {
+                                #[cfg(target_os = "windows")]
+                                {
+                                    self.camguard_vcam_installed =
+                                        crate::output::win_shm::is_registered(
+                                            crate::output::win_shm::WinVirtualCamKind::CamGuard,
+                                        );
+                                }
                                 self.runtime.send(RuntimeCommand::ReconnectSink);
                             }
+                            #[cfg(target_os = "windows")]
+                            self.render_vcam_driver_button(ui, ctx);
                             if ui
                                 .checkbox(&mut self.config.output.enabled, "Active")
                                 .changed()

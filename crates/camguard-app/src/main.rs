@@ -22,6 +22,8 @@ struct CliArgs {
     force_test_pattern: bool,
     start_minimized: bool,
     headless_frames: Option<u64>,
+    install_vcam: bool,
+    uninstall_vcam: bool,
     show_help: bool,
 }
 
@@ -31,6 +33,8 @@ fn parse_args() -> Result<CliArgs> {
         force_test_pattern: false,
         start_minimized: false,
         headless_frames: None,
+        install_vcam: false,
+        uninstall_vcam: false,
         show_help: false,
     };
 
@@ -59,6 +63,12 @@ fn parse_args() -> Result<CliArgs> {
                 }
                 out.headless_frames = Some(n);
             }
+            "--install-vcam" => {
+                out.install_vcam = true;
+            }
+            "--uninstall-vcam" => {
+                out.uninstall_vcam = true;
+            }
             "-h" | "--help" => {
                 out.show_help = true;
             }
@@ -81,6 +91,8 @@ fn print_help() {
          \t--test-pattern             Force synthetic 720p color-bar source\n\
          \t--start-minimized          Start hidden in the system tray\n\
          \t--headless-frames <N>      Run N frames without GUI and print telemetry\n\
+         \t--install-vcam             Register standalone CamGuard Virtual Camera (Windows UAC)\n\
+         \t--uninstall-vcam           Unregister standalone CamGuard Virtual Camera (Windows UAC)\n\
          \t-h, --help                 Show this help message",
         env!("CARGO_PKG_VERSION")
     );
@@ -95,6 +107,29 @@ fn main() -> Result<()> {
     if cli.show_help {
         print_help();
         return Ok(());
+    }
+
+    if cli.install_vcam || cli.uninstall_vcam {
+        #[cfg(target_os = "windows")]
+        {
+            let dll = crate::output::vcam_reg::find_vcam_dll().context(
+                "camguard_vcam.dll not found next to camguard.exe or in working directory",
+            )?;
+            if cli.install_vcam {
+                crate::output::vcam_reg::install_vcam_elevated(&dll)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!("CamGuard Virtual Camera registered successfully from {}", dll.display());
+            } else {
+                crate::output::vcam_reg::uninstall_vcam_elevated(&dll)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                println!("CamGuard Virtual Camera unregistered successfully.");
+            }
+            return Ok(());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            bail!("--install-vcam / --uninstall-vcam are Windows-only; on Linux use v4l2loopback");
+        }
     }
 
     let config = AppConfig::load_or_default(&cli.config_path)
@@ -120,7 +155,7 @@ fn main() -> Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("CamGuard — Privacy Virtual Camera")
-        .with_inner_size([430.0, 620.0])
+        .with_inner_size([430.0, 640.0])
         .with_min_inner_size([380.0, 480.0])
         .with_icon(icon::window_icon_data());
 
