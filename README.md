@@ -1,76 +1,131 @@
 # CamGuard
 
-**CamGuard** is a lightweight, cross-platform (Windows & Linux), source-available desktop application written in **Rust** that acts as a real-time **Anti-Side-Channel Privacy Virtual Camera** between your physical webcam and video conferencing apps (Zoom, Google Meet, Microsoft Teams, OBS).
+**CamGuard** is a lightweight, local-first **Anti-Side-Channel Privacy Virtual Camera** written in **Rust** for Windows and Linux. It sits between your physical webcam and video conferencing apps (Zoom, Google Meet, Microsoft Teams, Discord, OBS) to scrub unintentional visual leaks from your video feed in real time.
 
-Unlike fragile adversarial pixel noise (which H.264/VP9/AV1 video compression strips away), CamGuard uses compression-resilient countermeasures: localized spatial masking/blur, specular glare clamping, and ROI temporal decimation.
+Video codecs like H.264, VP9, and AV1 strip away fragile adversarial pixel noise. CamGuard instead uses **compression-resilient countermeasures** (localized specular clamping/inpainting, spatial masking, and temporal decimation) applied only inside detected sensitive regions so your call stays sharp and natural.
 
-## Roadmap Status
-- [x] **Phase 1 — Project Scaffold & Passthrough:** Workspace crates, pre-allocated 720p30 capture/output loop, standalone Windows DirectShow Virtual Camera DLL (`camguard_vcam.dll` — no OBS Studio required) + OBS fallback & Linux `v4l2loopback` sink, `egui` control panel, system tray, global pause hotkey (`Ctrl+Shift+P`), and `config.toml` persistence.
-- [ ] **Phase 2 — Inference Engine & Face Pipeline:** `ort` async worker, automated quantized ONNX model downloader, Reflection Suppression, Eye/Gaze Anti-Inference, and Silent Lip-Reading Defense.
-- [ ] **Phase 3 — Hands, Pen, Text & Screens Pipeline:** Palm/hand landmarks, YOLOX-S object detection, PP-OCR text detection, and selective background screen/whiteboard masking.
-- [ ] **Phase 4 — Optimization & Packaging:** Hot-loop SIMD/CPU tuning, memory profiling, and release packaging.
+---
 
-## Architecture Overview
+## What Each Defense Does
+
+| Defense | Side-Channel Threat | How It Works | Status |
+|---|---|---|---|
+| **Reflection Suppression** | **Screen & room reflections in eyeglasses and eyes.** Attackers or viewers can zoom into bright reflections on glasses lenses or corneas to read what is on your monitor. | Uses face/eye landmark boxes (`Glasses`, `LeftEye`, `RightEye`) to isolate the eye/lens zone, detects bright low-saturation specular glare, clamps highlight intensity, and inpaints from nearby non-glare pixels. *Note: Designed for eye/glasses reflections; use your meeting app's virtual background to hide wall mirrors or full room backgrounds.* | **Active** |
+| **Eye & Gaze Anti-Inference** | **Gaze tracking & attention inference.** High-framerate iris and micro-saccade tracking can reveal what part of your screen you are reading or typing on. | Decimates and smooths updates inside detected eye ROIs so micro-saccades and exact gaze targets are obscured while keeping natural head motion. | Planned |
+| **Hands & Keyboard Protection** | **Keystroke timing & hand inference.** Visible hands, wrists, or keyboard edges can leak typing cadence, passwords, and PINs. | Applies localized blur and temporal decimation around detected hands and keyboards to break fine finger-motion and keystroke-timing cues. | Planned |
+| **Pen, Paper & Text Masking** | **Readable notes & handwriting.** Sticky notes, documents on your desk, or pen-tip movement can expose confidential text, even in brief frames. | Masks detected text blocks, paper sheets, and pen-tip motion before frames leave the virtual camera. | Planned |
+| **Silent Lip-Reading Defense** | **Automated lip-reading (AVSR).** Even when muted, modern models can reconstruct spoken words from 30 FPS mouth video. | Downsamples and holds updates inside the mouth ROI to ~3-5 FPS with feathered edges, disrupting frame-by-frame viseme tracking while muted. | Planned |
+| **Background Screens & Whiteboards** | **Secondary monitors, phones, & whiteboards.** Background displays or whiteboards behind you often leak code, messages, or diagrams. | Selectively blurs detected screens, laptops, phones, and whiteboards without blurring your face or foreground. | Planned |
+
+---
+
+## Controls & Performance Tuning
+
+### Protection & Hotkey
+- **Protection Active / Paused (`Ctrl+Shift+P`):** Instantly toggles CamGuard between filtering and raw hardware passthrough (useful when you intentionally want to show something to the camera).
+- **Hide vs. Quit:** **Hide** (or clicking the window close `X`) minimizes CamGuard to the system tray while keeping the virtual camera running; **Quit** exits CamGuard completely.
+
+### Mode (Background AI Scan Budget)
+**Mode** controls how often and at what internal resolution the background AI detector scans your frames; it **never reduces your webcam or virtual camera output resolution** (e.g., your call stays `1280×720`):
+- **Eco (Weak PC):** Scans `1/6` frames at `320×180` internal input. Lowest CPU usage.
+- **Balanced:** Scans `1/4` frames at `320×320` internal input. Default balance of responsiveness and CPU.
+- **Max Privacy:** Scans `1/2` frames at `480×270` internal input. Fastest tracking for quick head movement.
+
+### Priority (`1` · `2` · `3`)
+Each defense has an independent **Priority** selector (`1` = Green/Low, `2` = Yellow/Medium, `3` = Red/High). **More priority = more resources:** higher priority increases filter strength, blend radius, and sensitivity at a slightly higher CPU cost.
+
+---
+
+## 100% Local & Private
+
+- **Zero cloud calls, zero telemetry.** Every frame stays strictly in memory on your machine.
+- On first run with a face defense active, CamGuard automatically downloads and caches two open-source components locally in `models/`:
+  - **YuNet (`face_detection_yunet_2023mar_int8.onnx`, ~98 KB, MIT License):** Lightweight face & 5-keypoint detector.
+  - **Microsoft ONNX Runtime (`v1.22.0`, MIT License):** `onnxruntime.dll` (Windows) / `libonnxruntime.so` (Linux) loaded dynamically at runtime. *(Not downloaded again if already present in `models/` or beside the executable.)*
+
+---
+
+## Architecture
 
 ```text
-+-----------------------------------------------------------------------------+
-| Thread 1: Real-Time Loop (30 FPS, zero per-frame allocations)               |
-|  Physical Webcam (nokhwa)                                                   |
-|       │  RGB24 (PreallocatedFrame)                                          |
-|       ▼                                                                     |
-|  DefensePipeline (instant raw passthrough when paused)                      |
-|       ├─► Windows: Standalone CamGuard DirectShow Filter ("CamGuardVirtualCamVideo")
-|       │            (or OBS Virtual Camera fallback if already installed)    |
-|       ├─► Linux:   v4l2loopback (/dev/video10, YUYV)                        |
-|       └─► PreviewSlot (try_lock, active only when UI preview is expanded)   |
-+-----------------------------------------------------------------------------+
-        ▲ latest tracked ROIs (lock-free snapshot, Phases 2-3)
-+-----------------------------------------------------------------------------+
-| Thread 2: Async ML Worker (camguard-ml, Phases 2-3)                         |
-|  Downscaled frames (stride 2..6 by preset) -> ONNX Runtime -> ROI Smoother  |
-+-----------------------------------------------------------------------------+
++-------------------------------------------------------------------------------+
+| Thread 1: Real-Time Loop (30 FPS, pre-allocated RGB24 buffers)                |
+|  Physical Webcam (nokhwa)                                                     |
+|       │                                                                       |
+|       ▼                                                                       |
+|  DefensePipeline (instant raw passthrough when paused)                        |
+|       ├─► Windows: CamGuard DirectShow Filter ("CamGuard Virtual Camera")     |
+|       │            (or OBS Virtual Camera fallback if installed)              |
+|       ├─► Linux:   v4l2loopback (/dev/video10, YUYV)                          |
+|       └─► PreviewSlot (try_lock, active only when Live Preview is expanded)   |
++-------------------------------------------------------------------------------+
+        ▲ smoothed TrackedRoi snapshot (lock-free, EMA + brief hold-over)
++-------------------------------------------------------------------------------+
+| Thread 2: Async ML Worker (camguard-ml)                                       |
+|  Downscaled frame (stride 2/4/6 by Mode) ─► YuNet (ONNX Runtime) ─► ROIs      |
++-------------------------------------------------------------------------------+
         ▲ commands / telemetry
-+-----------------------------------------------------------------------------+
-| UI & OS Integration: eframe/egui popover + tray-icon + global-hotkey        |
-+-----------------------------------------------------------------------------+
++-------------------------------------------------------------------------------+
+| UI & OS Integration: egui control panel + system tray + global hotkey         |
++-------------------------------------------------------------------------------+
 ```
 
-## Setup & Prerequisites
+---
 
-### Windows (Standalone — No OBS Required)
-- **Built-in Virtual Camera Driver (`camguard_vcam.dll`):** CamGuard builds its own pure-Rust DirectShow filter DLL alongside `camguard.exe`.
-  - Keep `camguard.exe` and `camguard_vcam.dll` in the same folder (or zip them together for GitHub Releases).
-  - Click **Install Driver** in the **Devices** section of the CamGuard UI (or run `camguard.exe --install-vcam`), accept the one-time Windows UAC prompt, and **"CamGuard Virtual Camera"** will appear in Zoom, Google Meet, Microsoft Teams, Discord, and OBS.
-  - To uninstall later, click **Uninstall Driver** or run `camguard.exe --uninstall-vcam`.
-  - *(If you already have OBS Studio installed, CamGuard also supports OBS Virtual Camera as an automatic fallback without extra setup.)*
-- **Rust Toolchain (for building from source):** Rust `1.92.0+` (`stable-x86_64-pc-windows-msvc`) + Visual Studio C++ Build Tools.
+## Setup & Installation
+
+### Windows (Standalone - No OBS Required)
+1. Keep `camguard.exe` and `camguard_vcam.dll` in the same folder.
+2. Launch `camguard.exe`, then click **Install Driver** in the **Devices** section (or run `camguard.exe --install-vcam`) and accept the one-time Windows UAC prompt.
+3. Select **CamGuard Virtual Camera** inside Zoom, Google Meet, Microsoft Teams, Discord, or OBS.
+4. To remove the virtual camera driver later, click **Uninstall Driver** or run `camguard.exe --uninstall-vcam`.
+
+*(If OBS Studio is already installed, CamGuard can also use OBS Virtual Camera automatically as a fallback.)*
 
 ### Linux
-- **Virtual Camera Driver (`v4l2loopback`):**
-  ```bash
-  sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="CamGuard" exclusive_caps=1
-  ```
-- **System Libraries (Debian/Ubuntu):**
-  ```bash
-  sudo apt-get install libv4l-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libclang-dev
-  ```
+1. Load `v4l2loopback`:
+   ```bash
+   sudo modprobe v4l2loopback devices=1 video_nr=10 card_label="CamGuard" exclusive_caps=1
+   ```
+2. Install system build/runtime libraries (Debian/Ubuntu):
+   ```bash
+   sudo apt-get install libv4l-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libclang-dev
+   ```
 
-## Building & Running
+---
+
+## Building from Source
+
+Requires **Rust 1.92+** (and Visual Studio C++ Build Tools on Windows).
 
 ```bash
-# Build both camguard.exe and camguard_vcam.dll in release mode
+# Build camguard binary and camguard_vcam DirectShow DLL in release mode
 cargo build --release
 
-# Build and run the GUI control panel
+# Run the GUI control panel in dev mode
 cargo run -p camguard-app
 
-# Headless smoke test (15 frames, requires a connected camera; prints telemetry summary and exits)
-cargo run -p camguard-app -- --headless-frames 15
+# Run the workspace test suite
+cargo test --workspace
 ```
 
-See [config.example.toml](config.example.toml) for all configuration options.
+### CLI Options
+```text
+camguard [OPTIONS]
+    --config <PATH>        Path to config.toml (default: config.toml)
+    --headless-frames <N>  Capture and process N frames without GUI, print telemetry, and exit
+    --install-vcam         Register standalone CamGuard Virtual Camera (Windows UAC)
+    --uninstall-vcam       Unregister standalone CamGuard Virtual Camera (Windows UAC)
+    -h, --help             Show help
+```
+
+### Configuration
+CamGuard reads and automatically persists settings to `config.toml` in the working directory. See [config.example.toml](config.example.toml) for all available fields.
+
+---
 
 ## License
+
 Licensed under the **[PolyForm Noncommercial License 1.0.0](LICENSE)** (`PolyForm-Noncommercial-1.0.0`).
 
 - Free for personal, academic, research, and other **noncommercial** use.

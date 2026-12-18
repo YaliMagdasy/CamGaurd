@@ -18,7 +18,7 @@ enabled = true
 
 [defenses.reflection]
 enabled = true
-# Priority level: "low" (1) | "medium" (2) | "high" (3) — higher uses more resources
+# Priority level: "low" (1) | "medium" (2) | "high" (3) - higher uses more resources
 intensity = "medium"
 
 [defenses.eye_gaze]
