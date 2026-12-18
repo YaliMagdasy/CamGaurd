@@ -19,8 +19,6 @@ use crate::ui::icon;
 
 struct CliArgs {
     config_path: PathBuf,
-    force_test_pattern: bool,
-    start_minimized: bool,
     headless_frames: Option<u64>,
     install_vcam: bool,
     uninstall_vcam: bool,
@@ -30,8 +28,6 @@ struct CliArgs {
 fn parse_args() -> Result<CliArgs> {
     let mut out = CliArgs {
         config_path: PathBuf::from("config.toml"),
-        force_test_pattern: false,
-        start_minimized: false,
         headless_frames: None,
         install_vcam: false,
         uninstall_vcam: false,
@@ -44,12 +40,6 @@ fn parse_args() -> Result<CliArgs> {
             "--config" => {
                 let val = args.next().context("--config requires a file path")?;
                 out.config_path = PathBuf::from(val);
-            }
-            "--test-pattern" => {
-                out.force_test_pattern = true;
-            }
-            "--start-minimized" => {
-                out.start_minimized = true;
             }
             "--headless-frames" => {
                 let val = args
@@ -88,8 +78,6 @@ fn print_help() {
          \tcamguard [OPTIONS]\n\n\
          OPTIONS:\n\
          \t--config <PATH>            Path to config.toml (default: config.toml)\n\
-         \t--test-pattern             Force synthetic 720p color-bar source\n\
-         \t--start-minimized          Start hidden in the system tray\n\
          \t--headless-frames <N>      Run N frames without GUI and print telemetry\n\
          \t--install-vcam             Register standalone CamGuard Virtual Camera (Windows UAC)\n\
          \t--uninstall-vcam           Unregister standalone CamGuard Virtual Camera (Windows UAC)\n\
@@ -136,9 +124,15 @@ fn main() -> Result<()> {
         .with_context(|| format!("failed to load config from {}", cli.config_path.display()))?;
 
     if let Some(frame_limit) = cli.headless_frames {
-        let mut rt = RuntimeHandle::spawn(config, cli.force_test_pattern, Some(frame_limit));
+        let mut rt = RuntimeHandle::spawn(config, Some(frame_limit));
         rt.wait();
         let snap = rt.telemetry().snapshot();
+        if snap.frames_total == 0 && !snap.camera_connected {
+            if let Some(note) = snap.camera_note {
+                bail!("{} ({note})", snap.source_label);
+            }
+            bail!("{}", snap.source_label);
+        }
         println!(
             "frames={} resolution={}x{} fps={:.1} avg_ms={:.3} source=\"{}\" sink=\"{}\" sink_connected={}",
             snap.frames_total,
@@ -155,8 +149,8 @@ fn main() -> Result<()> {
 
     let viewport = egui::ViewportBuilder::default()
         .with_title("CamGuard — Privacy Virtual Camera")
-        .with_inner_size([430.0, 640.0])
-        .with_min_inner_size([380.0, 480.0])
+        .with_inner_size([480.0, 680.0])
+        .with_min_inner_size([380.0, 420.0])
         .with_icon(icon::window_icon_data());
 
     let native_options = eframe::NativeOptions {
@@ -165,21 +159,11 @@ fn main() -> Result<()> {
     };
 
     let config_path = cli.config_path;
-    let force_test_pattern = cli.force_test_pattern;
-    let start_minimized = cli.start_minimized;
 
     eframe::run_native(
         "CamGuard",
         native_options,
-        Box::new(move |cc| {
-            Ok(Box::new(CamGuardApp::new(
-                cc,
-                config,
-                config_path,
-                force_test_pattern,
-                start_minimized,
-            )))
-        }),
+        Box::new(move |cc| Ok(Box::new(CamGuardApp::new(cc, config, config_path)))),
     )
     .map_err(|e| anyhow::anyhow!("eframe error: {e}"))?;
 

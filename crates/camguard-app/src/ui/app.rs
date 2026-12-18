@@ -14,13 +14,16 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use camguard_core::config::{AppConfig, Intensity, PerformancePreset};
 use camguard_core::defenses::DefenseId;
-use camguard_core::telemetry::SharedTelemetry;
+use camguard_core::telemetry::{SharedTelemetry, TelemetrySnapshot};
 
 use crate::capture::{self, CameraDescriptor};
 use crate::runtime::{RuntimeCommand, RuntimeHandle};
 use crate::ui::hotkey::HotkeyHandle;
 use crate::ui::tray::{TrayHandle, TrayMenuIds};
 use crate::ui::WindowController;
+
+const MAX_CONTENT_WIDTH: f32 = 760.0;
+const PRIORITY_COL_W: f32 = 88.0;
 
 enum UiCommand {
     SyncState,
@@ -66,20 +69,14 @@ impl CamGuardApp {
         cc: &eframe::CreationContext<'_>,
         config: AppConfig,
         config_path: PathBuf,
-        force_test_pattern: bool,
-        start_minimized_override: bool,
     ) -> Self {
         apply_dark_theme(&cc.egui_ctx);
 
-        let initial_minimized = start_minimized_override || config.ui.start_minimized;
         let hwnd_raw = extract_win32_hwnd(cc);
-        let window = WindowController::new(cc.egui_ctx.clone(), !initial_minimized, hwnd_raw);
-        if initial_minimized {
-            window.hide();
-        }
+        let window = WindowController::new(cc.egui_ctx.clone(), hwnd_raw);
 
         let cameras = capture::enumerate_cameras();
-        let runtime = RuntimeHandle::spawn(config.clone(), force_test_pattern, None);
+        let runtime = RuntimeHandle::spawn(config.clone(), None);
 
         let tray = match TrayHandle::new(config.paused) {
             Ok(t) => Some(t),
@@ -162,6 +159,46 @@ impl CamGuardApp {
         }
     }
 
+    #[cfg(test)]
+    fn new_for_test(ctx: &egui::Context) -> Self {
+        apply_dark_theme(ctx);
+        let mut config = AppConfig::default();
+        config.output.enabled = false;
+        let runtime = RuntimeHandle::spawn_with_opener(config.clone(), Some(1), |_| {
+            Err(crate::capture::CaptureError::NoCamera)
+        });
+        let (_ui_tx, ui_rx) = unbounded();
+        Self {
+            last_synced_paused: config.paused,
+            config,
+            config_path: PathBuf::from("camguard_test_unused.toml"),
+            config_dirty: false,
+            last_config_save: Instant::now(),
+            runtime,
+            cameras: Vec::new(),
+            preview_texture: None,
+            last_preview_seq: 0,
+            preview_open: false,
+            window: WindowController::new(ctx.clone(), 0),
+            should_quit: Arc::new(AtomicBool::new(false)),
+            ui_rx,
+            tray: None,
+            _hotkey: None,
+            sys: System::new(),
+            pid: None,
+            last_sys_refresh: Instant::now(),
+            cpu_pct: 0.0,
+            ram_mb: 0,
+            status_toast: None,
+            #[cfg(target_os = "windows")]
+            camguard_vcam_installed: false,
+            #[cfg(target_os = "windows")]
+            vcam_busy: false,
+            #[cfg(target_os = "windows")]
+            vcam_action_rx: None,
+        }
+    }
+
     fn flush_config_if_dirty(&mut self, force: bool) {
         if !self.config_dirty {
             return;
@@ -204,6 +241,9 @@ impl CamGuardApp {
     }
 
     fn selected_camera_label(&self) -> String {
+        if self.cameras.is_empty() {
+            return "No camera detected".to_owned();
+        }
         self.cameras
             .iter()
             .find(|c| c.id == self.config.camera.source)
@@ -212,12 +252,16 @@ impl CamGuardApp {
                 if self.config.camera.source == capture::AUTO_CAMERA_ID {
                     "Auto (Default Webcam)".to_owned()
                 } else {
-                    self.config.camera.source.clone()
+                    format!("{} (disconnected)", self.config.camera.source)
                 }
             })
     }
 
-    fn update_preview_texture(&mut self, ctx: &egui::Context) {
+    fn update_preview_texture(&mut self, ctx: &egui::Context, camera_connected: bool) {
+        if !camera_connected {
+            self.preview_texture = None;
+            return;
+        }
         if !self.window.is_visible() || !self.preview_open {
             return;
         }
@@ -299,9 +343,8 @@ impl CamGuardApp {
 
         if ui.add_enabled(!self.vcam_busy, btn).clicked() {
             let Some(dll) = crate::output::vcam_reg::find_vcam_dll() else {
-                self.status_toast = Some(
-                    "camguard_vcam.dll not found next to camguard.exe".to_owned(),
-                );
+                self.status_toast =
+                    Some("camguard_vcam.dll not found next to camguard.exe".to_owned());
                 return;
             };
             self.vcam_busy = true;
@@ -325,6 +368,1019 @@ impl CamGuardApp {
                 })
                 .ok();
         }
+    }
+
+    fn draw_ui(&mut self, ctx: &egui::Context, snap: &TelemetrySnapshot, current_paused: bool) {
+        let is_initializing = !snap.camera_connected && snap.source_label == "Initializing...";
+        let no_camera_detected = !is_initializing
+            && (self.cameras.is_empty()
+                || (!snap.camera_connected && snap.source_label == "No camera detected"));
+
+        // 1. Fixed Header Bar
+        egui::TopBottomPanel::top("camguard_header")
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(14, 19, 25))
+                    .inner_margin(egui::Margin::symmetric(14, 10)),
+            )
+            .show(ctx, |ui| {
+                centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
+                    split_row(
+                        ui,
+                        24.0,
+                        |ui| {
+                            if ui.small_button("Hide").clicked() {
+                                self.window.hide();
+                            }
+                        },
+                        |ui| {
+                            let (dot_color, dot_tip) = if !snap.camera_connected && !is_initializing
+                            {
+                                (
+                                    egui::Color32::from_rgb(239, 68, 68),
+                                    "No physical camera connected",
+                                )
+                            } else if is_initializing {
+                                (
+                                    egui::Color32::from_rgb(100, 116, 139),
+                                    "Initializing camera...",
+                                )
+                            } else if current_paused {
+                                (
+                                    egui::Color32::from_rgb(245, 158, 11),
+                                    "Protection paused (raw passthrough)",
+                                )
+                            } else {
+                                (
+                                    egui::Color32::from_rgb(16, 185, 129),
+                                    "Protection active",
+                                )
+                            };
+                            let (rect, dot_resp) =
+                                ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.5, dot_color);
+                            dot_resp.on_hover_text(dot_tip);
+
+                            ui.label(
+                                egui::RichText::new("CamGuard")
+                                    .strong()
+                                    .size(16.0)
+                                    .color(egui::Color32::WHITE),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .small()
+                                    .color(egui::Color32::from_rgb(130, 145, 165)),
+                            );
+
+                            if ui.available_width() >= 135.0 {
+                                egui::Frame::NONE
+                                    .fill(egui::Color32::from_rgb(24, 38, 48))
+                                    .corner_radius(4.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new("Phase 1 · Passthrough")
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(94, 234, 212)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                            }
+                        },
+                    );
+                });
+            });
+
+        // 2. Fixed Footer Telemetry + Quit
+        egui::TopBottomPanel::bottom("camguard_footer")
+            .resizable(false)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(14, 19, 25))
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
+            )
+            .show(ctx, |ui| {
+                centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
+                    split_row(
+                        ui,
+                        22.0,
+                        |ui| {
+                            if ui.small_button("Quit").clicked() {
+                                self.should_quit.store(true, Ordering::SeqCst);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        },
+                        |ui| {
+                            let footer_text = format!(
+                                "{:.1} FPS · {:.2} ms · CPU {:.1}% · {} MB · dropped {}",
+                                snap.fps,
+                                snap.frame_time_ms,
+                                self.cpu_pct,
+                                self.ram_mb,
+                                snap.frames_dropped
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&footer_text)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(footer_text);
+                        },
+                    );
+                });
+            });
+
+        // 3. Scrollable Responsive Central Content
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::central_panel(&ctx.style())
+                    .inner_margin(egui::Margin::ZERO)
+                    .fill(egui::Color32::from_rgb(17, 22, 29)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("camguard_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(14, 12))
+                            .show(ui, |ui| {
+                                centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
+                                    // Master Pause / Resume Button
+                                    let (btn_fill, btn_text_color, title, subtitle) =
+                                        if current_paused {
+                                            (
+                                                egui::Color32::from_rgb(146, 64, 14),
+                                                egui::Color32::from_rgb(254, 243, 199),
+                                                "PAUSED — Raw Passthrough",
+                                                "Click or press Ctrl+Shift+P to resume privacy protection",
+                                            )
+                                        } else {
+                                            (
+                                                egui::Color32::from_rgb(6, 95, 70),
+                                                egui::Color32::from_rgb(236, 253, 245),
+                                                "Protection Active",
+                                                "Hotkey: Ctrl+Shift+P to instant-pause",
+                                            )
+                                        };
+
+                                    let master_btn = egui::Button::new(
+                                        egui::RichText::new(title)
+                                            .strong()
+                                            .size(14.0)
+                                            .color(btn_text_color),
+                                    )
+                                    .fill(btn_fill)
+                                    .corner_radius(8.0)
+                                    .min_size(egui::vec2(ui.available_width(), 38.0));
+
+                                    if ui
+                                        .add(master_btn)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        let now_paused = self.runtime.toggle_pause();
+                                        self.last_synced_paused = now_paused;
+                                        self.config.paused = now_paused;
+                                        self.config_dirty = true;
+                                        if let Some(tray) = &self.tray {
+                                            tray.set_paused(now_paused);
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    let (sub_text, sub_color) = if no_camera_detected {
+                                        (
+                                            "No camera detected — connect a webcam and click Refresh.",
+                                            egui::Color32::from_rgb(245, 158, 11),
+                                        )
+                                    } else if !snap.camera_connected && !is_initializing {
+                                        (
+                                            snap.camera_note
+                                                .as_deref()
+                                                .unwrap_or(snap.source_label.as_str()),
+                                            egui::Color32::from_rgb(245, 158, 11),
+                                        )
+                                    } else if let Some(hk_note) = snap.hotkey_note.as_deref() {
+                                        (
+                                            hk_note,
+                                            if snap.hotkey_ok {
+                                                egui::Color32::from_rgb(148, 163, 184)
+                                            } else {
+                                                egui::Color32::from_rgb(251, 191, 36)
+                                            },
+                                        )
+                                    } else {
+                                        (subtitle, egui::Color32::from_rgb(148, 163, 184))
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(sub_text)
+                                                .small()
+                                                .color(sub_color),
+                                        )
+                                        .wrap(),
+                                    );
+
+                                    ui.add_space(8.0);
+
+                                    // Performance Preset Card
+                                    card_frame(ui, |ui| {
+                                        split_row(
+                                            ui,
+                                            18.0,
+                                            |ui| {
+                                                let (iw, ih) = self.config.preset.inference_size();
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "1/{} frames · {iw}x{ih}",
+                                                            self.config.preset.inference_stride()
+                                                        ))
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Preset")
+                                                        .strong()
+                                                        .size(12.5),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let avail = ui.available_width().max(1.0);
+                                            let spacing = ui.spacing().item_spacing.x;
+                                            let btn_w =
+                                                ((avail - spacing * 2.0) / 3.0).floor().max(80.0);
+                                            for preset in PerformancePreset::ALL {
+                                                let selected = self.config.preset == preset;
+                                                let (fill, stroke, text_col) = if selected {
+                                                    (
+                                                        egui::Color32::from_rgb(16, 185, 129),
+                                                        egui::Stroke::new(
+                                                            1.0,
+                                                            egui::Color32::from_rgb(52, 211, 153),
+                                                        ),
+                                                        egui::Color32::from_rgb(10, 20, 16),
+                                                    )
+                                                } else {
+                                                    (
+                                                        egui::Color32::from_rgb(31, 41, 55),
+                                                        egui::Stroke::new(
+                                                            1.0,
+                                                            egui::Color32::from_rgb(51, 65, 85),
+                                                        ),
+                                                        egui::Color32::from_rgb(203, 213, 225),
+                                                    )
+                                                };
+                                                let btn = egui::Button::new(
+                                                    egui::RichText::new(preset.label())
+                                                        .small()
+                                                        .strong()
+                                                        .color(text_col),
+                                                )
+                                                .fill(fill)
+                                                .stroke(stroke)
+                                                .corner_radius(6.0)
+                                                .min_size(egui::vec2(btn_w, 28.0))
+                                                .truncate();
+                                                if ui
+                                                    .add(btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                    && !selected
+                                                {
+                                                    self.config.preset = preset;
+                                                    self.config_dirty = true;
+                                                    self.runtime
+                                                        .send(RuntimeCommand::SetPreset(preset));
+                                                }
+                                            }
+                                        });
+                                    });
+
+                                    ui.add_space(8.0);
+
+                                    // Defense Modules Card
+                                    card_frame(ui, |ui| {
+                                        let card_avail = ui.available_width();
+                                        split_row(
+                                            ui,
+                                            18.0,
+                                            |ui| {
+                                                if card_avail > 260.0 {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            "Filters activate in Phases 2–3",
+                                                        )
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(
+                                                            130, 145, 165,
+                                                        )),
+                                                    );
+                                                }
+                                            },
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Defense Modules")
+                                                        .strong()
+                                                        .size(12.5),
+                                                );
+                                            },
+                                        );
+
+                                        ui.add_space(6.0);
+
+                                        split_row(
+                                            ui,
+                                            18.0,
+                                            |ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(PRIORITY_COL_W, 18.0),
+                                                    egui::Layout::centered_and_justified(
+                                                        egui::Direction::LeftToRight,
+                                                    ),
+                                                    |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new("Priority")
+                                                                .small()
+                                                                .strong()
+                                                                .color(egui::Color32::from_rgb(
+                                                                    148, 163, 184,
+                                                                )),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("Module")
+                                                        .small()
+                                                        .strong()
+                                                        .color(egui::Color32::from_rgb(
+                                                            148, 163, 184,
+                                                        )),
+                                                );
+                                            },
+                                        );
+
+                                        let sep_y = ui.cursor().top() + 2.0;
+                                        let sep_left = ui.max_rect().left();
+                                        let sep_right = sep_left + ui.available_width();
+                                        ui.painter().hline(
+                                            sep_left..=sep_right,
+                                            sep_y,
+                                            egui::Stroke::new(
+                                                1.0,
+                                                egui::Color32::from_rgb(38, 49, 64),
+                                            ),
+                                        );
+                                        ui.add_space(6.0);
+
+                                        let mut defenses_changed = false;
+                                        for id in DefenseId::ALL {
+                                            let setting = self.config.defenses.get_mut(id);
+                                            let was_enabled = setting.enabled;
+                                            let mut row_enabled = was_enabled;
+                                            let mut row_intensity = setting.intensity;
+                                            let hover_tip = format!(
+                                                "{} ({})",
+                                                id.description(),
+                                                id.phase_tag()
+                                            );
+
+                                            split_row(
+                                                ui,
+                                                26.0,
+                                                |ui| {
+                                                    priority_selector(
+                                                        ui,
+                                                        &mut row_intensity,
+                                                        was_enabled,
+                                                    );
+                                                },
+                                                |ui| {
+                                                    toggle_switch(ui, &mut row_enabled);
+
+                                                    let label_color = if row_enabled {
+                                                        egui::Color32::from_rgb(226, 232, 240)
+                                                    } else {
+                                                        egui::Color32::from_rgb(130, 145, 165)
+                                                    };
+                                                    let mut job = egui::text::LayoutJob::default();
+                                                    job.append(
+                                                        id.label(),
+                                                        0.0,
+                                                        egui::TextFormat {
+                                                            font_id: egui::FontId::proportional(
+                                                                13.0,
+                                                            ),
+                                                            color: label_color,
+                                                            ..Default::default()
+                                                        },
+                                                    );
+                                                    job.append(
+                                                        &format!("  {}", id.phase_tag()),
+                                                        0.0,
+                                                        egui::TextFormat {
+                                                            font_id: egui::FontId::proportional(
+                                                                10.5,
+                                                            ),
+                                                            color: egui::Color32::from_rgb(
+                                                                100, 116, 139,
+                                                            ),
+                                                            ..Default::default()
+                                                        },
+                                                    );
+
+                                                    let lbl_resp = ui
+                                                        .add(
+                                                            egui::Label::new(job)
+                                                                .truncate()
+                                                                .sense(egui::Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text(&hover_tip);
+                                                    if lbl_resp.clicked() {
+                                                        row_enabled = !row_enabled;
+                                                    }
+                                                },
+                                            );
+
+                                            if row_enabled != setting.enabled
+                                                || row_intensity != setting.intensity
+                                            {
+                                                setting.enabled = row_enabled;
+                                                setting.intensity = row_intensity;
+                                                defenses_changed = true;
+                                            }
+                                        }
+
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(
+                                                    "Note: More priority = more resources (1 = lowest, 3 = highest).",
+                                                )
+                                                .small()
+                                                .color(egui::Color32::from_rgb(130, 145, 165)),
+                                            )
+                                            .wrap(),
+                                        );
+
+                                        if defenses_changed {
+                                            self.config_dirty = true;
+                                            self.runtime.send(RuntimeCommand::UpdateDefenses(
+                                                self.config.defenses.clone(),
+                                            ));
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+
+                                    // Devices Card
+                                    card_frame(ui, |ui| {
+                                        ui.label(
+                                            egui::RichText::new("Devices")
+                                                .strong()
+                                                .size(12.5),
+                                        );
+                                        ui.add_space(6.0);
+
+                                        let mut refresh_clicked = false;
+                                        split_row(
+                                            ui,
+                                            24.0,
+                                            |ui| {
+                                                refresh_clicked =
+                                                    ui.small_button("Refresh").clicked();
+                                            },
+                                            |ui| {
+                                                ui.label("Camera:");
+                                                let combo_w = (ui.available_width() - 4.0).max(40.0);
+                                                let current_label = self.selected_camera_label();
+                                                let selected_text = if no_camera_detected {
+                                                    egui::RichText::new(&current_label).color(
+                                                        egui::Color32::from_rgb(245, 158, 11),
+                                                    )
+                                                } else {
+                                                    egui::RichText::new(&current_label)
+                                                };
+                                                let mut new_source: Option<String> = None;
+                                                egui::ComboBox::from_id_salt("camera_select")
+                                                    .width(combo_w)
+                                                    .truncate()
+                                                    .selected_text(selected_text)
+                                                    .show_ui(ui, |ui| {
+                                                        if self.cameras.is_empty() {
+                                                            ui.label(
+                                                                egui::RichText::new(
+                                                                    "No camera detected",
+                                                                )
+                                                                .italics()
+                                                                .color(egui::Color32::from_rgb(
+                                                                    245, 158, 11,
+                                                                )),
+                                                            );
+                                                        } else {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    self.config.camera.source
+                                                                        == capture::AUTO_CAMERA_ID,
+                                                                    "Auto (Default Webcam)",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                new_source = Some(
+                                                                    capture::AUTO_CAMERA_ID
+                                                                        .to_owned(),
+                                                                );
+                                                            }
+                                                            for cam in &self.cameras {
+                                                                let sel = self.config.camera.source
+                                                                    == cam.id;
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        sel, &cam.name,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    new_source =
+                                                                        Some(cam.id.clone());
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+
+                                                if let Some(src) = new_source {
+                                                    self.config.camera.source = src.clone();
+                                                    self.config_dirty = true;
+                                                    self.preview_texture = None;
+                                                    self.runtime
+                                                        .send(RuntimeCommand::SetCameraSource(src));
+                                                }
+                                            },
+                                        );
+
+                                        if refresh_clicked {
+                                            self.cameras = capture::enumerate_cameras();
+                                            if !self.cameras.is_empty() {
+                                                let selected_missing = self.config.camera.source
+                                                    != capture::AUTO_CAMERA_ID
+                                                    && !self.cameras.iter().any(|c| {
+                                                        c.id == self.config.camera.source
+                                                    });
+                                                if selected_missing {
+                                                    self.config.camera.source =
+                                                        capture::AUTO_CAMERA_ID.to_owned();
+                                                    self.config_dirty = true;
+                                                }
+                                                if !snap.camera_connected || selected_missing {
+                                                    self.preview_texture = None;
+                                                    self.runtime.send(
+                                                        RuntimeCommand::SetCameraSource(
+                                                            self.config.camera.source.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            } else if snap.camera_connected {
+                                                self.preview_texture = None;
+                                                self.runtime.send(
+                                                    RuntimeCommand::SetCameraSource(
+                                                        self.config.camera.source.clone(),
+                                                    ),
+                                                );
+                                            }
+                                        }
+
+                                        if no_camera_detected {
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(
+                                                        "No camera detected. Connect a webcam and click Refresh.",
+                                                    )
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(245, 158, 11)),
+                                                )
+                                                .wrap(),
+                                            );
+                                        } else if let Some(note) = &snap.camera_note {
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(note)
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(
+                                                            245, 158, 11,
+                                                        )),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+
+                                        ui.add_space(6.0);
+
+                                        let out_color = if snap.sink_connected {
+                                            egui::Color32::from_rgb(16, 185, 129)
+                                        } else {
+                                            egui::Color32::from_rgb(245, 158, 11)
+                                        };
+                                        let card_w = ui.available_width();
+
+                                        if card_w >= 520.0 {
+                                            split_row(
+                                                ui,
+                                                24.0,
+                                                |ui| {
+                                                    if ui.small_button("Retry").clicked() {
+                                                        #[cfg(target_os = "windows")]
+                                                        {
+                                                            self.camguard_vcam_installed =
+                                                                crate::output::win_shm::is_registered(
+                                                                    crate::output::win_shm::WinVirtualCamKind::CamGuard,
+                                                                );
+                                                        }
+                                                        self.runtime
+                                                            .send(RuntimeCommand::ReconnectSink);
+                                                    }
+                                                    #[cfg(target_os = "windows")]
+                                                    self.render_vcam_driver_button(ui, ctx);
+
+                                                    let lbl = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new("Active")
+                                                                    .small(),
+                                                            )
+                                                            .sense(egui::Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    let sw = toggle_switch(
+                                                        ui,
+                                                        &mut self.config.output.enabled,
+                                                    );
+                                                    if lbl.clicked() {
+                                                        self.config.output.enabled =
+                                                            !self.config.output.enabled;
+                                                    }
+                                                    if lbl.clicked() || sw.changed() {
+                                                        self.config_dirty = true;
+                                                        self.runtime.send(
+                                                            RuntimeCommand::SetOutputEnabled(
+                                                                self.config.output.enabled,
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                                |ui| {
+                                                    ui.label("Output:");
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&snap.sink_label)
+                                                                .color(out_color),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&snap.sink_label);
+                                                },
+                                            );
+                                        } else {
+                                            split_row(
+                                                ui,
+                                                24.0,
+                                                |ui| {
+                                                    let lbl = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new("Active")
+                                                                    .small(),
+                                                            )
+                                                            .sense(egui::Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    let sw = toggle_switch(
+                                                        ui,
+                                                        &mut self.config.output.enabled,
+                                                    );
+                                                    if lbl.clicked() {
+                                                        self.config.output.enabled =
+                                                            !self.config.output.enabled;
+                                                    }
+                                                    if lbl.clicked() || sw.changed() {
+                                                        self.config_dirty = true;
+                                                        self.runtime.send(
+                                                            RuntimeCommand::SetOutputEnabled(
+                                                                self.config.output.enabled,
+                                                            ),
+                                                        );
+                                                    }
+                                                },
+                                                |ui| {
+                                                    ui.label("Output:");
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&snap.sink_label)
+                                                                .color(out_color),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&snap.sink_label);
+                                                },
+                                            );
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                #[cfg(target_os = "windows")]
+                                                self.render_vcam_driver_button(ui, ctx);
+                                                if ui.small_button("Retry").clicked() {
+                                                    #[cfg(target_os = "windows")]
+                                                    {
+                                                        self.camguard_vcam_installed =
+                                                            crate::output::win_shm::is_registered(
+                                                                crate::output::win_shm::WinVirtualCamKind::CamGuard,
+                                                            );
+                                                    }
+                                                    self.runtime
+                                                        .send(RuntimeCommand::ReconnectSink);
+                                                }
+                                            });
+                                        }
+
+                                        if let Some(hint) = &snap.sink_hint {
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(hint)
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(
+                                                            251, 191, 36,
+                                                        )),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+
+                                    // Collapsible Live Preview Card
+                                    card_frame(ui, |ui| {
+                                        let card_w = ui.available_width();
+                                        let preview_was_open = self.preview_open;
+                                        let mut debug_overlay = self.config.ui.debug_overlay;
+                                        let mut toggle_preview_clicked = false;
+                                        split_row(
+                                            ui,
+                                            22.0,
+                                            |ui| {
+                                                if preview_was_open {
+                                                    let lbl = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(
+                                                                    "Debug overlay",
+                                                                )
+                                                                .small(),
+                                                            )
+                                                            .sense(egui::Sense::click()),
+                                                        )
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    toggle_switch(ui, &mut debug_overlay);
+                                                    if lbl.clicked() {
+                                                        debug_overlay = !debug_overlay;
+                                                    }
+                                                }
+                                            },
+                                            |ui| {
+                                                let toggle_label = if preview_was_open {
+                                                    "▼ Live Preview"
+                                                } else if card_w < 260.0 {
+                                                    "▶ Live Preview"
+                                                } else {
+                                                    "▶ Live Preview (collapsed to save CPU)"
+                                                };
+                                                let btn = egui::Button::selectable(
+                                                    preview_was_open,
+                                                    egui::RichText::new(toggle_label)
+                                                        .strong()
+                                                        .size(12.5),
+                                                )
+                                                .truncate();
+                                                if ui
+                                                    .add(btn)
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    toggle_preview_clicked = true;
+                                                }
+                                            },
+                                        );
+                                        if debug_overlay != self.config.ui.debug_overlay {
+                                            self.config.ui.debug_overlay = debug_overlay;
+                                            self.config_dirty = true;
+                                        }
+                                        if toggle_preview_clicked {
+                                            self.preview_open = !self.preview_open;
+                                        }
+
+                                        if self.preview_open {
+                                            ui.add_space(6.0);
+                                            let avail_w = ui.available_width().max(1.0);
+                                            let viewport_h =
+                                                ctx.input(|i| i.content_rect().height());
+                                            let box_h = if snap.camera_connected {
+                                                (viewport_h * 0.45).clamp(150.0, 480.0)
+                                            } else {
+                                                (viewport_h * 0.30).clamp(120.0, 220.0)
+                                            };
+
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(avail_w, box_h),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                6.0,
+                                                egui::Color32::from_rgb(12, 16, 22),
+                                            );
+
+                                            if snap.camera_connected {
+                                                if let Some(tex) = &self.preview_texture {
+                                                    let [tw, th] = tex.size();
+                                                    let src_w = if snap.width > 0 {
+                                                        snap.width
+                                                    } else {
+                                                        tw as u32
+                                                    };
+                                                    let src_h = if snap.height > 0 {
+                                                        snap.height
+                                                    } else {
+                                                        th as u32
+                                                    };
+                                                    let draw_rect =
+                                                        fit_aspect_rect(rect, src_w, src_h);
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        draw_rect,
+                                                        egui::Rect::from_min_max(
+                                                            egui::pos2(0.0, 0.0),
+                                                            egui::pos2(1.0, 1.0),
+                                                        ),
+                                                        egui::Color32::WHITE,
+                                                    );
+                                                } else {
+                                                    ui.painter().text(
+                                                        rect.center(),
+                                                        egui::Align2::CENTER_CENTER,
+                                                        "Waiting for frame...",
+                                                        egui::FontId::proportional(12.5),
+                                                        egui::Color32::from_rgb(148, 163, 184),
+                                                    );
+                                                }
+                                            } else if is_initializing {
+                                                ui.painter().text(
+                                                    rect.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "Initializing camera...",
+                                                    egui::FontId::proportional(12.5),
+                                                    egui::Color32::from_rgb(148, 163, 184),
+                                                );
+                                            } else {
+                                                let msg_painter = ui.painter().with_clip_rect(rect);
+                                                let title_text = if snap.source_label
+                                                    == "Camera unavailable"
+                                                {
+                                                    snap.source_label.as_str()
+                                                } else {
+                                                    "No camera detected"
+                                                };
+                                                let wrap_w = (rect.width() - 24.0).max(40.0);
+                                                let title_galley = msg_painter.layout(
+                                                    title_text.to_owned(),
+                                                    egui::FontId::proportional(13.5),
+                                                    egui::Color32::from_rgb(245, 158, 11),
+                                                    wrap_w,
+                                                );
+                                                let sub_galley = msg_painter.layout(
+                                                    "Connect a webcam and click Refresh".to_owned(),
+                                                    egui::FontId::proportional(11.5),
+                                                    egui::Color32::from_rgb(148, 163, 184),
+                                                    wrap_w,
+                                                );
+                                                let total_h = title_galley.size().y
+                                                    + 4.0
+                                                    + sub_galley.size().y;
+                                                let start_y = rect.center().y - total_h * 0.5;
+                                                msg_painter.galley(
+                                                    egui::pos2(
+                                                        rect.center().x
+                                                            - title_galley.size().x * 0.5,
+                                                        start_y,
+                                                    ),
+                                                    title_galley.clone(),
+                                                    egui::Color32::from_rgb(245, 158, 11),
+                                                );
+                                                msg_painter.galley(
+                                                    egui::pos2(
+                                                        rect.center().x
+                                                            - sub_galley.size().x * 0.5,
+                                                        start_y + title_galley.size().y + 4.0,
+                                                    ),
+                                                    sub_galley,
+                                                    egui::Color32::from_rgb(148, 163, 184),
+                                                );
+                                            }
+
+                                            if self.config.ui.debug_overlay {
+                                                let state_tag =
+                                                    if !snap.camera_connected && !is_initializing {
+                                                        "NO CAMERA"
+                                                    } else if current_paused {
+                                                        "PAUSED"
+                                                    } else {
+                                                        "ACTIVE"
+                                                    };
+                                                let hud_text = format!(
+                                                    "{state_tag} | {}x{} | {:.1} FPS ({:.2} ms) | CPU {:.1}% | RAM {} MB | ROIs: 0 (Phase 2+)",
+                                                    snap.width,
+                                                    snap.height,
+                                                    snap.fps,
+                                                    snap.frame_time_ms,
+                                                    self.cpu_pct,
+                                                    self.ram_mb,
+                                                );
+                                                let max_hud = rect.shrink(6.0);
+                                                if max_hud.width() > 24.0 && max_hud.height() > 16.0
+                                                {
+                                                    let wrap_w = (max_hud.width() - 16.0).max(20.0);
+                                                    let hud_galley = ui.painter().layout(
+                                                        hud_text,
+                                                        egui::FontId::monospace(10.5),
+                                                        egui::Color32::from_rgb(167, 243, 208),
+                                                        wrap_w,
+                                                    );
+                                                    let hud_h = (hud_galley.size().y + 10.0)
+                                                        .min(max_hud.height());
+                                                    let hud_rect = egui::Rect::from_min_size(
+                                                        max_hud.min,
+                                                        egui::vec2(max_hud.width(), hud_h),
+                                                    );
+                                                    let hud_painter =
+                                                        ui.painter().with_clip_rect(hud_rect);
+                                                    hud_painter.rect_filled(
+                                                        hud_rect,
+                                                        4.0,
+                                                        egui::Color32::from_rgba_unmultiplied(
+                                                            10, 14, 20, 200,
+                                                        ),
+                                                    );
+                                                    hud_painter.galley(
+                                                        hud_rect.min + egui::vec2(8.0, 5.0),
+                                                        hud_galley,
+                                                        egui::Color32::from_rgb(167, 243, 208),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    });
+
+                                    if let Some(toast) = &self.status_toast {
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(toast)
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(248, 113, 113)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            });
+                    });
+            });
     }
 }
 
@@ -362,435 +1418,20 @@ impl eframe::App for CamGuardApp {
         self.flush_config_if_dirty(false);
 
         let is_visible = self.window.is_visible();
+        let snap = self.runtime.telemetry().snapshot();
         self.runtime
             .preview()
-            .set_enabled(is_visible && self.preview_open);
+            .set_enabled(is_visible && self.preview_open && snap.camera_connected);
 
         if !is_visible {
             return;
         }
 
         self.refresh_process_stats();
-        self.update_preview_texture(ctx);
-        let snap = self.runtime.telemetry().snapshot();
+        self.update_preview_texture(ctx, snap.camera_connected);
+        self.draw_ui(ctx, &snap, current_paused);
 
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::central_panel(&ctx.style())
-                    .inner_margin(egui::Margin::same(12))
-                    .fill(egui::Color32::from_rgb(17, 22, 29)),
-            )
-            .show(ctx, |ui| {
-                // 1. Header bar
-                ui.horizontal(|ui| {
-                    let dot_color = if current_paused {
-                        egui::Color32::from_rgb(245, 158, 11)
-                    } else {
-                        egui::Color32::from_rgb(16, 185, 129)
-                    };
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 4.5, dot_color);
-
-                    ui.label(
-                        egui::RichText::new("CamGuard")
-                            .strong()
-                            .size(16.0)
-                            .color(egui::Color32::WHITE),
-                    );
-                    ui.label(
-                        egui::RichText::new("v0.1.0")
-                            .small()
-                            .color(egui::Color32::from_rgb(130, 145, 165)),
-                    );
-
-                    egui::Frame::NONE
-                        .fill(egui::Color32::from_rgb(24, 38, 48))
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(6, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new("Phase 1 · Passthrough")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(94, 234, 212)),
-                            );
-                        });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Hide").clicked() {
-                            self.window.hide();
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-
-                // 2. Master Pause / Resume Button
-                let (btn_fill, btn_text_color, title, subtitle) = if current_paused {
-                    (
-                        egui::Color32::from_rgb(146, 64, 14),
-                        egui::Color32::from_rgb(254, 243, 199),
-                        "PAUSED — Raw Passthrough",
-                        "Click or press Ctrl+Shift+P to resume privacy protection",
-                    )
-                } else {
-                    (
-                        egui::Color32::from_rgb(6, 95, 70),
-                        egui::Color32::from_rgb(236, 253, 245),
-                        "Protection Active",
-                        "Hotkey: Ctrl+Shift+P to instant-pause",
-                    )
-                };
-
-                let master_btn = egui::Button::new(
-                    egui::RichText::new(title)
-                        .strong()
-                        .size(14.0)
-                        .color(btn_text_color),
-                )
-                .fill(btn_fill)
-                .corner_radius(6.0)
-                .min_size(egui::vec2(ui.available_width(), 36.0));
-
-                if ui.add(master_btn).clicked() {
-                    let now_paused = self.runtime.toggle_pause();
-                    self.last_synced_paused = now_paused;
-                    self.config.paused = now_paused;
-                    self.config_dirty = true;
-                    if let Some(tray) = &self.tray {
-                        tray.set_paused(now_paused);
-                    }
-                }
-                ui.horizontal(|ui| {
-                    let sub_text = snap.hotkey_note.as_deref().unwrap_or(subtitle);
-                    let sub_color = if snap.hotkey_ok {
-                        egui::Color32::from_rgb(148, 163, 184)
-                    } else {
-                        egui::Color32::from_rgb(251, 191, 36)
-                    };
-                    ui.label(egui::RichText::new(sub_text).small().color(sub_color));
-                });
-
-                ui.add_space(8.0);
-
-                // 3. Performance Preset row
-                card_frame(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Preset").strong().size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let (iw, ih) = self.config.preset.inference_size();
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "1/{} frames · {iw}x{ih}",
-                                    self.config.preset.inference_stride()
-                                ))
-                                .small()
-                                .color(egui::Color32::from_rgb(148, 163, 184)),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        for preset in PerformancePreset::ALL {
-                            let selected = self.config.preset == preset;
-                            if ui.selectable_label(selected, preset.label()).clicked() && !selected {
-                                self.config.preset = preset;
-                                self.config_dirty = true;
-                                self.runtime.send(RuntimeCommand::SetPreset(preset));
-                            }
-                        }
-                    });
-                });
-
-                ui.add_space(6.0);
-
-                // 4. Defense Modules card
-                card_frame(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Defense Modules").strong().size(12.5));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new("Filters activate in Phases 2–3")
-                                    .small()
-                                    .color(egui::Color32::from_rgb(130, 145, 165)),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-
-                    let mut defenses_changed = false;
-                    for id in DefenseId::ALL {
-                        let setting = self.config.defenses.get_mut(id);
-                        ui.horizontal(|ui| {
-                            if ui.checkbox(&mut setting.enabled, id.label()).changed() {
-                                defenses_changed = true;
-                            }
-                            ui.label(
-                                egui::RichText::new(id.phase_tag())
-                                    .small()
-                                    .color(egui::Color32::from_rgb(100, 116, 139)),
-                            );
-
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    for lvl in Intensity::ALL.into_iter().rev() {
-                                        let active = setting.intensity == lvl;
-                                        if ui
-                                            .selectable_label(
-                                                active,
-                                                egui::RichText::new(lvl.short_label()).small(),
-                                            )
-                                            .clicked()
-                                            && !active
-                                        {
-                                            setting.intensity = lvl;
-                                            defenses_changed = true;
-                                        }
-                                    }
-                                },
-                            );
-                        })
-                        .response
-                        .on_hover_text(id.description());
-                    }
-
-                    if defenses_changed {
-                        self.config_dirty = true;
-                        self.runtime
-                            .send(RuntimeCommand::UpdateDefenses(self.config.defenses.clone()));
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // 5. Devices card
-                card_frame(ui, |ui| {
-                    ui.label(egui::RichText::new("Devices").strong().size(12.5));
-                    ui.add_space(4.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label("Camera:");
-                        let current_label = self.selected_camera_label();
-                        let mut new_source: Option<String> = None;
-                        egui::ComboBox::from_id_salt("camera_select")
-                            .width(ui.available_width() - 72.0)
-                            .selected_text(current_label)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(
-                                        self.config.camera.source == capture::AUTO_CAMERA_ID,
-                                        "Auto (Default Webcam)",
-                                    )
-                                    .clicked()
-                                {
-                                    new_source = Some(capture::AUTO_CAMERA_ID.to_owned());
-                                }
-                                for cam in &self.cameras {
-                                    let sel = self.config.camera.source == cam.id;
-                                    if ui.selectable_label(sel, &cam.name).clicked() {
-                                        new_source = Some(cam.id.clone());
-                                    }
-                                }
-                            });
-
-                        if let Some(src) = new_source {
-                            self.config.camera.source = src.clone();
-                            self.config_dirty = true;
-                            self.runtime.send(RuntimeCommand::SetCameraSource(src));
-                        }
-
-                        if ui.small_button("Refresh").clicked() {
-                            self.cameras = capture::enumerate_cameras();
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Output:");
-                        let color = if snap.sink_connected {
-                            egui::Color32::from_rgb(16, 185, 129)
-                        } else {
-                            egui::Color32::from_rgb(245, 158, 11)
-                        };
-                        ui.label(egui::RichText::new(&snap.sink_label).color(color));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Retry").clicked() {
-                                #[cfg(target_os = "windows")]
-                                {
-                                    self.camguard_vcam_installed =
-                                        crate::output::win_shm::is_registered(
-                                            crate::output::win_shm::WinVirtualCamKind::CamGuard,
-                                        );
-                                }
-                                self.runtime.send(RuntimeCommand::ReconnectSink);
-                            }
-                            #[cfg(target_os = "windows")]
-                            self.render_vcam_driver_button(ui, ctx);
-                            if ui
-                                .checkbox(&mut self.config.output.enabled, "Active")
-                                .changed()
-                            {
-                                self.config_dirty = true;
-                                self.runtime.send(RuntimeCommand::SetOutputEnabled(
-                                    self.config.output.enabled,
-                                ));
-                            }
-                        });
-                    });
-
-                    if let Some(hint) = &snap.sink_hint {
-                        ui.label(
-                            egui::RichText::new(hint)
-                                .small()
-                                .color(egui::Color32::from_rgb(251, 191, 36)),
-                        );
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                // 6. Collapsible Live Preview
-                card_frame(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let toggle_label = if self.preview_open {
-                            "▼ Live Preview"
-                        } else {
-                            "▶ Live Preview (collapsed to save CPU)"
-                        };
-                        if ui
-                            .selectable_label(
-                                self.preview_open,
-                                egui::RichText::new(toggle_label).strong().size(12.5),
-                            )
-                            .clicked()
-                        {
-                            self.preview_open = !self.preview_open;
-                        }
-
-                        if self.preview_open {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .checkbox(&mut self.config.ui.debug_overlay, "Debug overlay")
-                                        .changed()
-                                    {
-                                        self.config_dirty = true;
-                                    }
-                                },
-                            );
-                        }
-                    });
-
-                    if self.preview_open {
-                        ui.add_space(6.0);
-                        let avail_w = ui.available_width();
-                        let aspect = if snap.width > 0 && snap.height > 0 {
-                            snap.height as f32 / snap.width as f32
-                        } else {
-                            9.0 / 16.0
-                        };
-                        let preview_h = (avail_w * aspect).clamp(120.0, 220.0);
-                        let size = egui::vec2(avail_w, preview_h);
-
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        if let Some(tex) = &self.preview_texture {
-                            ui.painter().image(
-                                tex.id(),
-                                rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
-                        } else {
-                            ui.painter().rect_filled(
-                                rect,
-                                4.0,
-                                egui::Color32::from_rgb(12, 16, 22),
-                            );
-                            ui.painter().text(
-                                rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "Waiting for frame...",
-                                egui::FontId::proportional(12.0),
-                                egui::Color32::from_rgb(148, 163, 184),
-                            );
-                        }
-
-                        if self.config.ui.debug_overlay {
-                            let hud_rect = egui::Rect::from_min_size(
-                                rect.min + egui::vec2(6.0, 6.0),
-                                egui::vec2((rect.width() - 12.0).max(80.0), 34.0),
-                            );
-                            ui.painter().rect_filled(
-                                hud_rect,
-                                4.0,
-                                egui::Color32::from_rgba_unmultiplied(10, 14, 20, 190),
-                            );
-                            let state_tag = if current_paused { "PAUSED" } else { "ACTIVE" };
-                            let hud_text = format!(
-                                "{state_tag} | {}x{} | {:.1} FPS ({:.2} ms) | CPU {:.1}% | RAM {} MB | ROIs: 0 (Phase 2+)",
-                                snap.width,
-                                snap.height,
-                                snap.fps,
-                                snap.frame_time_ms,
-                                self.cpu_pct,
-                                self.ram_mb,
-                            );
-                            ui.painter().text(
-                                hud_rect.min + egui::vec2(8.0, 17.0),
-                                egui::Align2::LEFT_CENTER,
-                                hud_text,
-                                egui::FontId::monospace(10.5),
-                                egui::Color32::from_rgb(167, 243, 208),
-                            );
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-
-                if let Some(toast) = &self.status_toast {
-                    ui.label(
-                        egui::RichText::new(toast)
-                            .small()
-                            .color(egui::Color32::from_rgb(248, 113, 113)),
-                    );
-                }
-
-                // 7. Footer telemetry + Quit
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{:.1} FPS · {:.2} ms · CPU {:.1}% · {} MB · dropped {}",
-                            snap.fps,
-                            snap.frame_time_ms,
-                            self.cpu_pct,
-                            self.ram_mb,
-                            snap.frames_dropped
-                        ))
-                        .small()
-                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                    );
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Quit").clicked() {
-                            self.should_quit.store(true, Ordering::SeqCst);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        if ui
-                            .checkbox(&mut self.config.ui.start_minimized, "Start hidden")
-                            .changed()
-                        {
-                            self.config_dirty = true;
-                        }
-                    });
-                });
-            });
-
-        if self.preview_open {
+        if self.preview_open && snap.camera_connected {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -803,13 +1444,197 @@ impl eframe::App for CamGuardApp {
     }
 }
 
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    egui::Color32::from_rgba_premultiplied(
+        egui::lerp(a.r() as f32..=b.r() as f32, t).round() as u8,
+        egui::lerp(a.g() as f32..=b.g() as f32, t).round() as u8,
+        egui::lerp(a.b() as f32..=b.b() as f32, t).round() as u8,
+        egui::lerp(a.a() as f32..=b.a() as f32, t).round() as u8,
+    )
+}
+
+fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+    let desired_size = egui::vec2(34.0, 18.0);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *on, "")
+    });
+
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = 0.5 * rect.height();
+        let off_track = if response.hovered() {
+            egui::Color32::from_rgb(63, 78, 100)
+        } else {
+            egui::Color32::from_rgb(47, 59, 77)
+        };
+        let on_track = if response.hovered() {
+            egui::Color32::from_rgb(32, 201, 145)
+        } else {
+            egui::Color32::from_rgb(16, 185, 129)
+        };
+        let track_color = lerp_color(off_track, on_track, how_on);
+        let stroke_color = lerp_color(
+            egui::Color32::from_rgb(71, 85, 105),
+            egui::Color32::from_rgb(52, 211, 153),
+            how_on,
+        );
+
+        ui.painter().rect(
+            rect,
+            radius,
+            track_color,
+            egui::Stroke::new(1.0, stroke_color),
+            egui::StrokeKind::Inside,
+        );
+
+        let circle_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let center = egui::pos2(circle_x, rect.center().y);
+        ui.painter()
+            .circle_filled(center, 0.72 * radius, egui::Color32::from_rgb(241, 245, 249));
+    }
+
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn priority_selector(ui: &mut egui::Ui, intensity: &mut Intensity, module_enabled: bool) -> bool {
+    let mut changed = false;
+    ui.allocate_ui_with_layout(
+        egui::vec2(PRIORITY_COL_W, 22.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for lvl in Intensity::ALL {
+                let active = *intensity == lvl;
+                let (fill, stroke, text_col) = match (active, module_enabled) {
+                    (true, true) => (
+                        egui::Color32::from_rgb(16, 185, 129),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(52, 211, 153)),
+                        egui::Color32::from_rgb(10, 20, 16),
+                    ),
+                    (true, false) => (
+                        egui::Color32::from_rgb(20, 83, 65),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 110, 88)),
+                        egui::Color32::from_rgb(180, 210, 198),
+                    ),
+                    (false, _) => (
+                        egui::Color32::from_rgb(31, 41, 55),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)),
+                        egui::Color32::from_rgb(148, 163, 184),
+                    ),
+                };
+
+                let btn = egui::Button::new(
+                    egui::RichText::new(lvl.priority_label())
+                        .small()
+                        .strong()
+                        .color(text_col),
+                )
+                .fill(fill)
+                .stroke(stroke)
+                .corner_radius(4.0)
+                .min_size(egui::vec2(26.0, 20.0));
+
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(lvl.priority_tooltip())
+                    .clicked()
+                    && !active
+                {
+                    *intensity = lvl;
+                    changed = true;
+                }
+            }
+        },
+    );
+    changed
+}
+
+fn centered_column(ui: &mut egui::Ui, max_width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let avail_w = ui.available_width().max(1.0);
+    let content_w = avail_w.min(max_width);
+    let side_pad = ((avail_w - content_w) * 0.5).max(0.0);
+    let rect = ui.available_rect_before_wrap();
+    let col_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + side_pad, rect.top()),
+        egui::pos2(rect.left() + side_pad + content_w, rect.bottom()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(col_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_width(content_w);
+    add_contents(&mut child);
+    let bottom = child.min_rect().bottom().max(rect.top());
+    ui.advance_cursor_after_rect(egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(rect.left() + avail_w, bottom),
+    ));
+}
+
+fn split_row(
+    ui: &mut egui::Ui,
+    height: f32,
+    right: impl FnOnce(&mut egui::Ui),
+    left: impl FnOnce(&mut egui::Ui),
+) {
+    let total_w = ui.available_width().max(1.0);
+    ui.allocate_ui_with_layout(
+        egui::vec2(total_w, height),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            right(ui);
+            let rem_w = ui.available_width().max(1.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(rem_w, height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(rem_w);
+                    let clip = ui.clip_rect().intersect(ui.max_rect());
+                    ui.set_clip_rect(clip);
+                    left(ui);
+                },
+            );
+        },
+    );
+}
+
 fn card_frame(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let outer_w = ui.available_width().max(1.0);
     egui::Frame::NONE
         .fill(egui::Color32::from_rgb(24, 31, 41))
         .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(38, 49, 64)))
-        .corner_radius(6.0)
-        .inner_margin(egui::Margin::same(8))
-        .show(ui, add_contents);
+        .corner_radius(8.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width((outer_w - 24.0).max(1.0));
+            add_contents(ui);
+        });
+}
+
+fn fit_aspect_rect(container: egui::Rect, src_w: u32, src_h: u32) -> egui::Rect {
+    let target_aspect = if src_w > 0 && src_h > 0 {
+        src_w as f32 / src_h as f32
+    } else {
+        16.0 / 9.0
+    };
+    let cw = container.width().max(1.0);
+    let ch = container.height().max(1.0);
+    let container_aspect = cw / ch;
+
+    let (w, h) = if container_aspect > target_aspect {
+        (ch * target_aspect, ch)
+    } else {
+        (cw, cw / target_aspect)
+    };
+    egui::Rect::from_center_size(container.center(), egui::vec2(w, h))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -906,4 +1731,98 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = egui::Color32::from_rgb(16, 185, 129);
     visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(236, 253, 245));
     ctx.set_visuals(visuals);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_aspect_rect_preserves_ratio() {
+        let wide = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 200.0));
+        let fitted_wide = fit_aspect_rect(wide, 1280, 720);
+        assert!(wide.contains_rect(fitted_wide));
+        assert!(((fitted_wide.width() / fitted_wide.height()) - (16.0 / 9.0)).abs() < 0.01);
+
+        let tall = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 800.0));
+        let fitted_tall = fit_aspect_rect(tall, 1280, 720);
+        assert!(tall.contains_rect(fitted_tall));
+        assert!(((fitted_tall.width() / fitted_tall.height()) - (16.0 / 9.0)).abs() < 0.01);
+
+        let exact = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(320.0, 180.0));
+        let fitted_exact = fit_aspect_rect(exact, 1280, 720);
+        assert!((fitted_exact.width() - 320.0).abs() < 0.01);
+        assert!((fitted_exact.height() - 180.0).abs() < 0.01);
+
+        let four_three = fit_aspect_rect(wide, 640, 480);
+        assert!(wide.contains_rect(four_three));
+        assert!(((four_three.width() / four_three.height()) - (4.0 / 3.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn selected_camera_label_reports_no_camera_when_empty() {
+        let ctx = egui::Context::default();
+        let mut app = CamGuardApp::new_for_test(&ctx);
+        assert_eq!(app.selected_camera_label(), "No camera detected");
+
+        app.cameras = vec![CameraDescriptor {
+            id: "index:0".to_owned(),
+            name: "[0] Integrated Webcam".to_owned(),
+        }];
+        assert_eq!(app.selected_camera_label(), "Auto (Default Webcam)");
+
+        app.config.camera.source = "index:0".to_owned();
+        assert_eq!(app.selected_camera_label(), "[0] Integrated Webcam");
+    }
+
+    #[test]
+    fn ui_layout_fits_across_resolutions_without_horizontal_overflow() {
+        let ctx = egui::Context::default();
+        let mut app = CamGuardApp::new_for_test(&ctx);
+
+        let sizes = [
+            (480.0_f32, 680.0_f32),
+            (380.0, 420.0),
+            (1920.0, 1080.0),
+            (380.0, 420.0),
+            (900.0, 500.0),
+        ];
+
+        let configs = [(false, false, false), (true, true, true)];
+
+        for (preview_open, debug_overlay, camera_connected) in configs {
+            app.preview_open = preview_open;
+            app.config.ui.debug_overlay = debug_overlay;
+            let mut snap = app.runtime.telemetry().snapshot();
+            snap.camera_connected = camera_connected;
+            if camera_connected {
+                snap.source_label = "Test Cam (1280x720@30)".to_owned();
+                snap.width = 1280;
+                snap.height = 720;
+                snap.fps = 30.0;
+            } else {
+                snap.source_label = "No camera detected".to_owned();
+            }
+
+            for &(w, h) in &sizes {
+                for _ in 0..3 {
+                    let raw_input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::pos2(0.0, 0.0),
+                            egui::vec2(w, h),
+                        )),
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(raw_input, |ctx| {
+                        app.draw_ui(ctx, &snap, false);
+                    });
+                }
+                let used = ctx.used_rect();
+                assert!(
+                    used.left() >= -1.0 && used.right() <= w + 1.0,
+                    "horizontal overflow at {w}x{h} (preview={preview_open}, hud={debug_overlay}, cam={camera_connected}): used_rect={used:?}"
+                );
+            }
+        }
+    }
 }

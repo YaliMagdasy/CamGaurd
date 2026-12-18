@@ -21,13 +21,13 @@ pub struct WindowController {
 }
 
 impl WindowController {
-    pub fn new(ctx: egui::Context, initially_visible: bool, hwnd_raw: isize) -> Self {
+    pub fn new(ctx: egui::Context, hwnd_raw: isize) -> Self {
         #[cfg(not(target_os = "windows"))]
         let _ = hwnd_raw;
 
         Self {
             ctx,
-            visible: Arc::new(AtomicBool::new(initially_visible)),
+            visible: Arc::new(AtomicBool::new(true)),
             #[cfg(target_os = "windows")]
             hwnd: Arc::new(AtomicIsize::new(hwnd_raw)),
         }

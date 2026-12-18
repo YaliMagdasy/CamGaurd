@@ -3,15 +3,17 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{unbounded, Sender};
+use crossbeam_channel::{unbounded, RecvTimeoutError, Sender};
 
-use camguard_core::config::{AppConfig, DefenseConfig, OutputConfig, PerformancePreset};
+use camguard_core::config::{
+    AppConfig, CameraConfig, DefenseConfig, OutputConfig, PerformancePreset,
+};
 use camguard_core::frame::{FrameMeta, PreallocatedFrame, PreviewSlot, RoiScratchpad};
 use camguard_core::pipeline::DefensePipeline;
 use camguard_core::roi::DetectionSnapshot;
 use camguard_core::telemetry::SharedTelemetry;
 
-use crate::capture;
+use crate::capture::{self, CaptureError, VideoSource};
 use crate::output::{self, null_sink::NullSink, VirtualCamSink};
 
 /// Commands sent asynchronously from the UI or hotkey handler to Thread 1.
@@ -35,11 +37,30 @@ pub struct RuntimeHandle {
 }
 
 impl RuntimeHandle {
-    pub fn spawn(
+    pub fn spawn(initial_config: AppConfig, max_frames: Option<u64>) -> Self {
+        Self::spawn_with_opener_impl(initial_config, max_frames, capture::open_source)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_opener<F>(
         initial_config: AppConfig,
-        force_test_pattern: bool,
         max_frames: Option<u64>,
-    ) -> Self {
+        opener: F,
+    ) -> Self
+    where
+        F: FnMut(&CameraConfig) -> Result<Box<dyn VideoSource>, CaptureError> + Send + 'static,
+    {
+        Self::spawn_with_opener_impl(initial_config, max_frames, opener)
+    }
+
+    fn spawn_with_opener_impl<F>(
+        initial_config: AppConfig,
+        max_frames: Option<u64>,
+        opener: F,
+    ) -> Self
+    where
+        F: FnMut(&CameraConfig) -> Result<Box<dyn VideoSource>, CaptureError> + Send + 'static,
+    {
         let (cmd_tx, cmd_rx) = unbounded();
         let paused = Arc::new(AtomicBool::new(initial_config.paused));
         let stop = Arc::new(AtomicBool::new(false));
@@ -57,8 +78,8 @@ impl RuntimeHandle {
             .spawn(move || {
                 run_realtime_loop(
                     initial_config,
-                    force_test_pattern,
                     max_frames,
+                    opener,
                     cmd_rx,
                     paused_t,
                     stop_t,
@@ -127,147 +148,279 @@ impl Drop for RuntimeHandle {
     }
 }
 
+struct LoopState {
+    config: AppConfig,
+    source: Option<Box<dyn VideoSource>>,
+    sink: Box<dyn VirtualCamSink>,
+    w: u32,
+    h: u32,
+    fps: u32,
+    sink_active_for_camera: bool,
+    consecutive_read_errors: u32,
+    frame: PreallocatedFrame,
+    scratch: RoiScratchpad,
+    window_start: Instant,
+    window_frames: u32,
+    ema_proc_us: f64,
+}
+
+impl LoopState {
+    fn open_camera<F>(&mut self, opener: &mut F, telemetry: &SharedTelemetry)
+    where
+        F: FnMut(&CameraConfig) -> Result<Box<dyn VideoSource>, CaptureError>,
+    {
+        // Release the previous camera handle before opening a new one.
+        self.source = None;
+        match opener(&self.config.camera) {
+            Ok(new_src) => {
+                let (nw, nh) = new_src.resolution();
+                let nfps = new_src.fps();
+                telemetry.set_source_status(new_src.name(), true, None);
+                if !self.sink_active_for_camera || (nw, nh) != (self.w, self.h) || nfps != self.fps
+                {
+                    self.w = nw;
+                    self.h = nh;
+                    self.fps = nfps;
+                    self.frame.ensure_size(self.w, self.h);
+                    self.scratch =
+                        RoiScratchpad::new((self.w as usize) * (self.h as usize) * 3 / 4);
+                    telemetry.set_dimensions(self.w, self.h);
+                    self.sink = Box::new(NullSink);
+                    self.sink = open_and_report_sink(
+                        &self.config.output,
+                        self.w,
+                        self.h,
+                        self.fps,
+                        telemetry,
+                    );
+                    self.sink_active_for_camera = true;
+                }
+                self.source = Some(new_src);
+                self.consecutive_read_errors = 0;
+                self.window_frames = 0;
+                self.window_start = Instant::now();
+                self.ema_proc_us = 0.0;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Camera source unavailable");
+                self.w = 0;
+                self.h = 0;
+                self.fps = 0;
+                self.sink_active_for_camera = false;
+                self.sink = Box::new(NullSink);
+                self.sink = report_no_camera(&err, &self.config.output, telemetry);
+            }
+        }
+    }
+
+    fn handle_command<F>(
+        &mut self,
+        cmd: RuntimeCommand,
+        opener: &mut F,
+        telemetry: &SharedTelemetry,
+    ) where
+        F: FnMut(&CameraConfig) -> Result<Box<dyn VideoSource>, CaptureError>,
+    {
+        match cmd {
+            RuntimeCommand::UpdateDefenses(defenses) => {
+                self.config.defenses = defenses;
+            }
+            RuntimeCommand::SetPreset(preset) => {
+                self.config.preset = preset;
+            }
+            RuntimeCommand::SetCameraSource(src_id) => {
+                self.config.camera.source = src_id;
+                self.open_camera(opener, telemetry);
+            }
+            RuntimeCommand::ReconnectSink => {
+                self.sink = Box::new(NullSink);
+                if self.source.is_some() {
+                    self.sink = open_and_report_sink(
+                        &self.config.output,
+                        self.w,
+                        self.h,
+                        self.fps,
+                        telemetry,
+                    );
+                    self.sink_active_for_camera = true;
+                } else {
+                    self.sink = report_standby_sink(&self.config.output, telemetry);
+                    self.sink_active_for_camera = false;
+                }
+            }
+            RuntimeCommand::SetOutputEnabled(enabled) => {
+                self.config.output.enabled = enabled;
+                self.sink = Box::new(NullSink);
+                if self.source.is_some() {
+                    self.sink = open_and_report_sink(
+                        &self.config.output,
+                        self.w,
+                        self.h,
+                        self.fps,
+                        telemetry,
+                    );
+                    self.sink_active_for_camera = true;
+                } else {
+                    self.sink = report_standby_sink(&self.config.output, telemetry);
+                    self.sink_active_for_camera = false;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn run_realtime_loop(
-    mut config: AppConfig,
-    force_test_pattern: bool,
+fn run_realtime_loop<F>(
+    config: AppConfig,
     max_frames: Option<u64>,
+    mut opener: F,
     cmd_rx: crossbeam_channel::Receiver<RuntimeCommand>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     preview: Arc<PreviewSlot>,
     telemetry: Arc<SharedTelemetry>,
-) {
-    let (mut source, src_note) = capture::open_source(&config.camera, force_test_pattern);
-    let (mut w, mut h) = source.resolution();
-    let mut fps = source.fps();
-    telemetry.set_dimensions(w, h);
-    telemetry.set_source_label(source.name());
-    if let Some(note) = src_note {
-        tracing::info!("{note}");
-    }
+) where
+    F: FnMut(&CameraConfig) -> Result<Box<dyn VideoSource>, CaptureError>,
+{
+    let start_instant = Instant::now();
+    let mut state = LoopState {
+        config,
+        source: None,
+        sink: Box::new(NullSink),
+        w: 0,
+        h: 0,
+        fps: 0,
+        sink_active_for_camera: false,
+        consecutive_read_errors: 0,
+        frame: PreallocatedFrame::new(0, 0),
+        scratch: RoiScratchpad::new(0),
+        window_start: start_instant,
+        window_frames: 0,
+        ema_proc_us: 0.0,
+    };
 
-    let mut sink = open_and_report_sink(&config.output, w, h, fps, &telemetry);
+    state.open_camera(&mut opener, &telemetry);
 
-    let mut frame = PreallocatedFrame::new(w, h);
-    let mut scratch = RoiScratchpad::new((w as usize) * (h as usize) * 3 / 4);
     let mut pipeline = DefensePipeline::new();
     let empty_rois = DetectionSnapshot::default();
-
-    let start_instant = Instant::now();
-    let mut window_start = start_instant;
-    let mut window_frames: u32 = 0;
-    let mut ema_proc_us: f64 = 0.0;
     let mut seq: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         // 1. Drain UI/hotkey commands without blocking.
         while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                RuntimeCommand::UpdateDefenses(defenses) => {
-                    config.defenses = defenses;
-                }
-                RuntimeCommand::SetPreset(preset) => {
-                    config.preset = preset;
-                }
-                RuntimeCommand::SetCameraSource(src_id) => {
-                    config.camera.source = src_id;
-                    let (new_src, _note) = capture::open_source(&config.camera, false);
-                    let (nw, nh) = new_src.resolution();
-                    let nfps = new_src.fps();
-                    source = new_src;
-                    telemetry.set_source_label(source.name());
-                    if (nw, nh) != (w, h) || nfps != fps {
-                        w = nw;
-                        h = nh;
-                        fps = nfps;
-                        frame.ensure_size(w, h);
-                        telemetry.set_dimensions(w, h);
-                        // Drop old sink before reopening so shared memory isn't still held.
-                        drop(sink);
-                        sink = open_and_report_sink(&config.output, w, h, fps, &telemetry);
-                    }
-                }
-                RuntimeCommand::ReconnectSink => {
-                    drop(sink);
-                    sink = open_and_report_sink(&config.output, w, h, fps, &telemetry);
-                }
-                RuntimeCommand::SetOutputEnabled(enabled) => {
-                    config.output.enabled = enabled;
-                    drop(sink);
-                    sink = open_and_report_sink(&config.output, w, h, fps, &telemetry);
-                }
-            }
+            state.handle_command(cmd, &mut opener, &telemetry);
         }
 
-        // 2. Capture frame into pre-allocated RGB24 buffer.
-        if let Err(err) = source.read_frame_rgb(&mut frame) {
-            tracing::warn!(error = %err, "Frame capture failed");
-            telemetry.inc_frames_dropped();
-            thread::sleep(Duration::from_millis(5));
+        // 2. If no camera is connected, wait for commands without burning CPU.
+        if state.source.is_none() {
+            if max_frames.is_some() {
+                break;
+            }
+            match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(cmd) => state.handle_command(cmd, &mut opener, &telemetry),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
             continue;
         }
 
-        let (fw, fh) = (frame.width(), frame.height());
-        if (fw, fh) != (w, h) {
-            w = fw;
-            h = fh;
-            telemetry.set_dimensions(w, h);
-            drop(sink);
-            sink = open_and_report_sink(&config.output, w, h, fps, &telemetry);
+        // 3. Capture frame into pre-allocated RGB24 buffer.
+        let read_res = match state.source.as_mut() {
+            Some(src) => src.read_frame_rgb(&mut state.frame),
+            None => continue,
+        };
+        if let Err(err) = read_res {
+            tracing::warn!(error = %err, "Frame capture failed");
+            telemetry.inc_frames_dropped();
+            state.consecutive_read_errors += 1;
+            if state.consecutive_read_errors >= 60 {
+                state.source = None;
+                state.w = 0;
+                state.h = 0;
+                state.fps = 0;
+                state.sink_active_for_camera = false;
+                state.sink = Box::new(NullSink);
+                state.sink = report_no_camera(&err, &state.config.output, &telemetry);
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+            continue;
+        }
+        state.consecutive_read_errors = 0;
+
+        let (fw, fh) = (state.frame.width(), state.frame.height());
+        if (fw, fh) != (state.w, state.h) {
+            state.w = fw;
+            state.h = fh;
+            telemetry.set_dimensions(state.w, state.h);
+            state.sink = Box::new(NullSink);
+            state.sink = open_and_report_sink(
+                &state.config.output,
+                state.w,
+                state.h,
+                state.fps,
+                &telemetry,
+            );
+            state.sink_active_for_camera = true;
         }
 
         let proc_start = Instant::now();
         seq = seq.wrapping_add(1);
         let timestamp_ns = start_instant.elapsed().as_nanos() as u64;
         let meta = FrameMeta {
-            width: w,
-            height: h,
+            width: state.w,
+            height: state.h,
             sequence: seq,
             timestamp_ns,
         };
 
-        // 3. Apply defense pipeline (instant bypass if paused).
+        // 4. Apply defense pipeline (instant bypass if paused).
         let is_paused = paused.load(Ordering::Relaxed);
         pipeline.process(
-            &mut frame,
+            &mut state.frame,
             &meta,
             &empty_rois,
-            &config.defenses,
+            &state.config.defenses,
             is_paused,
-            &mut scratch,
+            &mut state.scratch,
         );
 
-        // 4. Push to virtual camera sink (never blocks on UI).
-        if sink.is_connected() {
-            if let Err(err) = sink.write_frame_rgb(frame.as_slice(), w, h, timestamp_ns) {
-                let msg = format!("Virtual camera write error ({err}) — switched to preview-only");
+        // 5. Push to virtual camera sink (never blocks on UI).
+        if state.sink.is_connected() {
+            if let Err(err) = state.sink.write_frame_rgb(
+                state.frame.as_slice(),
+                state.w,
+                state.h,
+                timestamp_ns,
+            ) {
+                let msg =
+                    format!("Virtual camera write error ({err}) — switched to preview-only");
                 tracing::warn!("{msg}");
-                sink = Box::new(NullSink);
-                telemetry.set_sink_status(sink.name(), false, Some(msg));
+                state.sink = Box::new(NullSink);
+                telemetry.set_sink_status(state.sink.name(), false, Some(msg));
             }
         }
 
-        // 5. Publish preview only when UI preview is open & visible.
-        preview.try_publish_from_rgb(frame.as_slice(), w, h, seq);
+        // 6. Publish preview only when UI preview is open & visible.
+        preview.try_publish_from_rgb(state.frame.as_slice(), state.w, state.h, seq);
 
-        // 6. Update telemetry counters.
+        // 7. Update telemetry counters.
         let proc_us = proc_start.elapsed().as_micros() as f64;
-        ema_proc_us = if ema_proc_us == 0.0 {
+        state.ema_proc_us = if state.ema_proc_us == 0.0 {
             proc_us
         } else {
-            ema_proc_us * 0.85 + proc_us * 0.15
+            state.ema_proc_us * 0.85 + proc_us * 0.15
         };
-        telemetry.set_frame_time_us(ema_proc_us.round() as u32);
+        telemetry.set_frame_time_us(state.ema_proc_us.round() as u32);
         telemetry.inc_frames_total();
 
-        window_frames += 1;
-        let win_elapsed = window_start.elapsed();
+        state.window_frames += 1;
+        let win_elapsed = state.window_start.elapsed();
         if win_elapsed >= Duration::from_millis(500) {
-            let measured_fps = window_frames as f32 / win_elapsed.as_secs_f32();
+            let measured_fps = state.window_frames as f32 / win_elapsed.as_secs_f32();
             telemetry.set_fps(measured_fps);
-            window_frames = 0;
-            window_start = Instant::now();
+            state.window_frames = 0;
+            state.window_start = Instant::now();
         }
 
         if let Some(limit) = max_frames {
@@ -278,6 +431,60 @@ fn run_realtime_loop(
             }
         }
     }
+}
+
+fn report_standby_sink(
+    output_cfg: &OutputConfig,
+    telemetry: &SharedTelemetry,
+) -> Box<dyn VirtualCamSink> {
+    if !output_cfg.enabled {
+        telemetry.set_sink_status(
+            "Disabled",
+            false,
+            Some("Virtual camera output is disabled".to_owned()),
+        );
+        return Box::new(NullSink);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use crate::output::win_shm::{is_registered, WinVirtualCamKind};
+        if !is_registered(WinVirtualCamKind::CamGuard) && !is_registered(WinVirtualCamKind::Obs) {
+            telemetry.set_sink_status(
+                "No Virtual Camera",
+                false,
+                Some(
+                    "CamGuard Virtual Camera not installed — click 'Install Driver' below (no OBS needed)"
+                        .to_owned(),
+                ),
+            );
+            return Box::new(NullSink);
+        }
+    }
+
+    telemetry.set_sink_status("Waiting for camera", false, None);
+    Box::new(NullSink)
+}
+
+fn report_no_camera(
+    err: &CaptureError,
+    output_cfg: &OutputConfig,
+    telemetry: &SharedTelemetry,
+) -> Box<dyn VirtualCamSink> {
+    telemetry.set_dimensions(0, 0);
+    telemetry.set_fps(0.0);
+    telemetry.set_frame_time_us(0);
+
+    let (label, note) = match err {
+        CaptureError::NoCamera => ("No camera detected", None),
+        CaptureError::Open(msg) => ("Camera unavailable", Some(msg.clone())),
+        CaptureError::Read(_) => (
+            "No camera detected",
+            Some("Camera disconnected — click Refresh to reconnect".to_owned()),
+        ),
+    };
+    telemetry.set_source_status(label, false, note);
+    report_standby_sink(output_cfg, telemetry)
 }
 
 fn open_and_report_sink(
@@ -296,16 +503,59 @@ fn open_and_report_sink(
 mod tests {
     use super::*;
 
+    struct StubSource {
+        w: u32,
+        h: u32,
+    }
+
+    impl VideoSource for StubSource {
+        fn name(&self) -> &str {
+            "Stub Camera"
+        }
+
+        fn resolution(&self) -> (u32, u32) {
+            (self.w, self.h)
+        }
+
+        fn fps(&self) -> u32 {
+            60
+        }
+
+        fn read_frame_rgb(&mut self, dst: &mut PreallocatedFrame) -> Result<(), CaptureError> {
+            dst.ensure_size(self.w, self.h);
+            dst.as_mut_slice().fill(128);
+            Ok(())
+        }
+    }
+
     #[test]
-    fn runtime_processes_five_test_pattern_frames() {
+    fn runtime_reports_no_camera_and_exits_headless() {
         let mut cfg = AppConfig::default();
-        cfg.camera.fps = 60;
-        let mut rt = RuntimeHandle::spawn(cfg, true, Some(5));
+        cfg.output.enabled = false;
+        let mut rt = RuntimeHandle::spawn_with_opener(cfg, Some(5), |_| Err(CaptureError::NoCamera));
+        rt.wait();
+        let snap = rt.telemetry().snapshot();
+        assert_eq!(snap.frames_total, 0);
+        assert!(!snap.camera_connected);
+        assert_eq!(snap.source_label, "No camera detected");
+        assert_eq!(snap.width, 0);
+        assert_eq!(snap.height, 0);
+        assert_eq!(snap.fps, 0.0);
+    }
+
+    #[test]
+    fn runtime_processes_frames_from_stub_source() {
+        let mut cfg = AppConfig::default();
+        cfg.output.enabled = false;
+        let mut rt = RuntimeHandle::spawn_with_opener(cfg, Some(5), |_| {
+            Ok(Box::new(StubSource { w: 4, h: 4 }))
+        });
         rt.wait();
         let snap = rt.telemetry().snapshot();
         assert_eq!(snap.frames_total, 5);
-        assert_eq!(snap.width, 1280);
-        assert_eq!(snap.height, 720);
+        assert!(snap.camera_connected);
+        assert_eq!(snap.width, 4);
+        assert_eq!(snap.height, 4);
         assert!(snap.fps > 0.0);
     }
 }

@@ -5,7 +5,7 @@
 Unlike fragile adversarial pixel noise (which H.264/VP9/AV1 video compression strips away), CamGuard uses compression-resilient countermeasures: localized spatial masking/blur, specular glare clamping, and ROI temporal decimation.
 
 ## Roadmap Status
-- [x] **Phase 1 — Project Scaffold & Passthrough:** Workspace crates, pre-allocated 720p30 capture/output loop (with synthetic test-pattern fallback), standalone Windows DirectShow Virtual Camera DLL (`camguard_vcam.dll` — no OBS Studio required) + OBS fallback & Linux `v4l2loopback` sink, `egui` control panel, system tray, global pause hotkey (`Ctrl+Shift+P`), and `config.toml` persistence.
+- [x] **Phase 1 — Project Scaffold & Passthrough:** Workspace crates, pre-allocated 720p30 capture/output loop, standalone Windows DirectShow Virtual Camera DLL (`camguard_vcam.dll` — no OBS Studio required) + OBS fallback & Linux `v4l2loopback` sink, `egui` control panel, system tray, global pause hotkey (`Ctrl+Shift+P`), and `config.toml` persistence.
 - [ ] **Phase 2 — Inference Engine & Face Pipeline:** `ort` async worker, automated quantized ONNX model downloader, Reflection Suppression, Eye/Gaze Anti-Inference, and Silent Lip-Reading Defense.
 - [ ] **Phase 3 — Hands, Pen, Text & Screens Pipeline:** Palm/hand landmarks, YOLOX-S object detection, PP-OCR text detection, and selective background screen/whiteboard masking.
 - [ ] **Phase 4 — Optimization & Packaging:** Hot-loop SIMD/CPU tuning, memory profiling, and release packaging.
@@ -15,7 +15,7 @@ Unlike fragile adversarial pixel noise (which H.264/VP9/AV1 video compression st
 ```text
 +-----------------------------------------------------------------------------+
 | Thread 1: Real-Time Loop (30 FPS, zero per-frame allocations)               |
-|  Physical Webcam (nokhwa) / Test Pattern                                    |
+|  Physical Webcam (nokhwa)                                                   |
 |       │  RGB24 (PreallocatedFrame)                                          |
 |       ▼                                                                     |
 |  DefensePipeline (instant raw passthrough when paused)                      |
@@ -64,11 +64,8 @@ cargo build --release
 # Build and run the GUI control panel
 cargo run -p camguard-app
 
-# Force the synthetic 720p color-bar source (useful without a physical webcam)
-cargo run -p camguard-app -- --test-pattern
-
-# Headless smoke test (15 frames, prints telemetry summary and exits)
-cargo run -p camguard-app -- --test-pattern --headless-frames 15
+# Headless smoke test (15 frames, requires a connected camera; prints telemetry summary and exits)
+cargo run -p camguard-app -- --headless-frames 15
 ```
 
 See [config.example.toml](config.example.toml) for all configuration options.

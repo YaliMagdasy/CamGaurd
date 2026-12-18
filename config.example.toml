@@ -6,7 +6,7 @@ paused = false
 preset = "balanced"
 
 [camera]
-# "auto", "test_pattern", or "index:0", "index:1", ...
+# "auto" or "index:0", "index:1", ...
 source = "auto"
 width = 1280
 height = 720
@@ -18,7 +18,7 @@ enabled = true
 
 [defenses.reflection]
 enabled = true
-# Options: "low" | "medium" | "high"
+# Priority level: "low" (1) | "medium" (2) | "high" (3) — higher uses more resources
 intensity = "medium"
 
 [defenses.eye_gaze]
@@ -42,7 +42,6 @@ enabled = true
 intensity = "medium"
 
 [ui]
-start_minimized = false
 debug_overlay = false
 
 [hotkey]

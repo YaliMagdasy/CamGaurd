@@ -19,11 +19,19 @@ pub enum Intensity {
 impl Intensity {
     pub const ALL: [Intensity; 3] = [Intensity::Low, Intensity::Medium, Intensity::High];
 
-    pub fn short_label(self) -> &'static str {
+    pub fn priority_label(self) -> &'static str {
         match self {
-            Intensity::Low => "Low",
-            Intensity::Medium => "Med",
-            Intensity::High => "High",
+            Intensity::Low => "1",
+            Intensity::Medium => "2",
+            Intensity::High => "3",
+        }
+    }
+
+    pub fn priority_tooltip(self) -> &'static str {
+        match self {
+            Intensity::Low => "Priority 1 (lowest — fewer resources)",
+            Intensity::Medium => "Priority 2 (balanced)",
+            Intensity::High => "Priority 3 (highest — more resources)",
         }
     }
 }
@@ -72,11 +80,11 @@ impl PerformancePreset {
     }
 }
 
-/// Physical or synthetic capture source configuration.
+/// Physical capture source configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraConfig {
-    /// `"auto"`, `"test_pattern"`, or `"index:<N>"`.
+    /// `"auto"` or `"index:<N>"`.
     pub source: String,
     pub width: u32,
     pub height: u32,
@@ -184,7 +192,6 @@ impl DefenseConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct UiConfig {
-    pub start_minimized: bool,
     pub debug_overlay: bool,
 }
 
@@ -220,7 +227,13 @@ impl AppConfig {
     /// Load configuration from `path`, returning `AppConfig::default()` if the file does not exist.
     pub fn load_or_default(path: &Path) -> Result<Self, CoreError> {
         match fs::read_to_string(path) {
-            Ok(raw) => Ok(toml::from_str(&raw)?),
+            Ok(raw) => {
+                let mut cfg: Self = toml::from_str(&raw)?;
+                if cfg.camera.source == "test_pattern" {
+                    cfg.camera.source = "auto".to_owned();
+                }
+                Ok(cfg)
+            }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(err) => Err(CoreError::Io(err)),
         }
@@ -279,7 +292,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.paused = true;
         cfg.preset = PerformancePreset::Eco;
-        cfg.camera.source = "test_pattern".to_owned();
+        cfg.camera.source = "index:1".to_owned();
         cfg.defenses.lip_reading.enabled = true;
         cfg.defenses.hands_keyboard.intensity = Intensity::High;
         cfg.ui.debug_overlay = true;
@@ -307,6 +320,20 @@ mod tests {
         assert_eq!(loaded.camera.width, 1280);
         assert_eq!(loaded.camera.height, 720);
         assert_eq!(loaded.hotkey.toggle_pause, "Ctrl+Shift+P");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn legacy_config_ignores_start_minimized_and_normalizes_test_pattern() {
+        let path = temp_config_path("legacy");
+        fs::write(
+            &path,
+            "[camera]\nsource = \"test_pattern\"\n\n[ui]\nstart_minimized = true\ndebug_overlay = true\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load_or_default(&path).unwrap();
+        assert_eq!(loaded.camera.source, "auto");
+        assert!(loaded.ui.debug_overlay);
         let _ = fs::remove_file(&path);
     }
 }

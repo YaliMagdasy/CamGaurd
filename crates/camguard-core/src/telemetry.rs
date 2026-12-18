@@ -5,6 +5,8 @@ use parking_lot::Mutex;
 #[derive(Debug, Clone)]
 struct StatusStrings {
     source_label: String,
+    camera_connected: bool,
+    camera_note: Option<String>,
     sink_label: String,
     sink_connected: bool,
     sink_hint: Option<String>,
@@ -16,6 +18,8 @@ impl Default for StatusStrings {
     fn default() -> Self {
         Self {
             source_label: "Initializing...".to_owned(),
+            camera_connected: false,
+            camera_note: None,
             sink_label: "Preview Only".to_owned(),
             sink_connected: false,
             sink_hint: None,
@@ -38,6 +42,8 @@ pub struct TelemetrySnapshot {
     pub frames_total: u64,
     pub frames_dropped: u64,
     pub source_label: String,
+    pub camera_connected: bool,
+    pub camera_note: Option<String>,
     pub sink_label: String,
     pub sink_connected: bool,
     pub sink_hint: Option<String>,
@@ -97,8 +103,16 @@ impl SharedTelemetry {
         self.frames_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn set_source_label(&self, label: impl Into<String>) {
-        self.strings.lock().source_label = label.into();
+    pub fn set_source_status(
+        &self,
+        label: impl Into<String>,
+        connected: bool,
+        note: Option<String>,
+    ) {
+        let mut s = self.strings.lock();
+        s.source_label = label.into();
+        s.camera_connected = connected;
+        s.camera_note = note;
     }
 
     pub fn set_sink_status(&self, label: impl Into<String>, connected: bool, hint: Option<String>) {
@@ -127,6 +141,8 @@ impl SharedTelemetry {
             frames_total: self.frames_total.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),
             source_label: s.source_label,
+            camera_connected: s.camera_connected,
+            camera_note: s.camera_note,
             sink_label: s.sink_label,
             sink_connected: s.sink_connected,
             sink_hint: s.sink_hint,
