@@ -667,7 +667,7 @@ dependencies = [
 
 [[package]]
 name = "camguard-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "camguard-core",
@@ -692,7 +692,7 @@ dependencies = [
 
 [[package]]
 name = "camguard-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "parking_lot",
  "serde",
@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "camguard-ml"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "camguard-core",
  "flate2",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "camguard-vcam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "parking_lot",
  "windows 0.61.3",
