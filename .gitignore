@@ -3,4 +3,7 @@
 /config.toml.tmp
 /models/*.onnx
 /models/*.onnx.data
+/models/*.dll
+/models/*.so
+/models/*.tmp
 *.pdb

@@ -58,9 +58,10 @@ gtk = "0.18.2"
 image = { version = "0.25.10", default-features = false }
 imageproc = "0.27.0"
 fast_image_resize = "6.2.0"
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "copy-dylibs"] }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
 ureq = "3.6.0"
 sha2 = "0.11.3"
+flate2 = "1.1.11"
 
 [profile.release]
 opt-level = 3
