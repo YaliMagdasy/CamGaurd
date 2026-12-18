@@ -26,6 +26,21 @@ pub fn preprocess_rgb_letterbox_bgr_nchw(
     canvas_h: u32,
     dst: &mut Vec<f32>,
 ) -> (u32, u32) {
+    let mut x_lut = Vec::new();
+    preprocess_rgb_letterbox_bgr_nchw_with_lut(rgb, src_w, src_h, canvas_w, canvas_h, dst, &mut x_lut)
+}
+
+/// Same as [`preprocess_rgb_letterbox_bgr_nchw`], reusing a precomputed horizontal lookup table
+/// and only zeroing the letterbox padding strips instead of the full canvas.
+pub fn preprocess_rgb_letterbox_bgr_nchw_with_lut(
+    rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    canvas_w: u32,
+    canvas_h: u32,
+    dst: &mut Vec<f32>,
+    x_lut: &mut Vec<(usize, usize, f32, f32)>,
+) -> (u32, u32) {
     let cw = canvas_w as usize;
     let ch = canvas_h as usize;
     let plane = cw * ch;
@@ -33,11 +48,11 @@ pub fn preprocess_rgb_letterbox_bgr_nchw(
     if dst.len() != total {
         dst.resize(total, 0.0);
     }
-    dst.fill(0.0);
 
     let sw = src_w as usize;
     let sh = src_h as usize;
     if sw == 0 || sh == 0 || cw == 0 || ch == 0 || rgb.len() != sw * sh * 3 {
+        dst.fill(0.0);
         return (1, 1);
     }
 
@@ -55,6 +70,20 @@ pub fn preprocess_rgb_letterbox_bgr_nchw(
     let x_ratio = sw as f32 / scaled_w as f32;
     let y_ratio = sh as f32 / scaled_h as f32;
 
+    if x_lut.len() != scaled_w {
+        x_lut.clear();
+        x_lut.reserve(scaled_w);
+        for dx in 0..scaled_w {
+            let sx_f = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx_f.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx_f - x0 as f32;
+            let inv_fx = 1.0 - fx;
+            x_lut.push((x0 * 3, x1 * 3, fx, inv_fx));
+        }
+    }
+
+    let src_stride = sw * 3;
     for dy in 0..scaled_h {
         let sy_f = ((dy as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, (sh - 1) as f32);
         let y0 = sy_f.floor() as usize;
@@ -63,44 +92,48 @@ pub fn preprocess_rgb_letterbox_bgr_nchw(
         let inv_fy = 1.0 - fy;
 
         let dst_row = dy * cw;
-        let row0 = y0 * sw;
-        let row1 = y1 * sw;
+        let row0 = &rgb[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &rgb[y1 * src_stride..(y1 + 1) * src_stride];
 
-        for dx in 0..scaled_w {
-            let sx_f = ((dx as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, (sw - 1) as f32);
-            let x0 = sx_f.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = sx_f - x0 as f32;
-            let inv_fx = 1.0 - fx;
-
+        for (dx, &(o0, o1, fx, inv_fx)) in x_lut.iter().enumerate() {
             let w00 = inv_fx * inv_fy;
             let w10 = fx * inv_fy;
             let w01 = inv_fx * fy;
             let w11 = fx * fy;
 
-            let p00 = (row0 + x0) * 3;
-            let p10 = (row0 + x1) * 3;
-            let p01 = (row1 + x0) * 3;
-            let p11 = (row1 + x1) * 3;
-
-            let r = rgb[p00] as f32 * w00
-                + rgb[p10] as f32 * w10
-                + rgb[p01] as f32 * w01
-                + rgb[p11] as f32 * w11;
-            let g = rgb[p00 + 1] as f32 * w00
-                + rgb[p10 + 1] as f32 * w10
-                + rgb[p01 + 1] as f32 * w01
-                + rgb[p11 + 1] as f32 * w11;
-            let b = rgb[p00 + 2] as f32 * w00
-                + rgb[p10 + 2] as f32 * w10
-                + rgb[p01 + 2] as f32 * w01
-                + rgb[p11 + 2] as f32 * w11;
+            let r = row0[o0] as f32 * w00
+                + row0[o1] as f32 * w10
+                + row1[o0] as f32 * w01
+                + row1[o1] as f32 * w11;
+            let g = row0[o0 + 1] as f32 * w00
+                + row0[o1 + 1] as f32 * w10
+                + row1[o0 + 1] as f32 * w01
+                + row1[o1 + 1] as f32 * w11;
+            let b = row0[o0 + 2] as f32 * w00
+                + row0[o1 + 2] as f32 * w10
+                + row1[o0 + 2] as f32 * w01
+                + row1[o1 + 2] as f32 * w11;
 
             let out_idx = dst_row + dx;
             b_plane[out_idx] = b;
             g_plane[out_idx] = g;
             r_plane[out_idx] = r;
         }
+
+        if scaled_w < cw {
+            let pad_start = dst_row + scaled_w;
+            let pad_end = dst_row + cw;
+            b_plane[pad_start..pad_end].fill(0.0);
+            g_plane[pad_start..pad_end].fill(0.0);
+            r_plane[pad_start..pad_end].fill(0.0);
+        }
+    }
+
+    if scaled_h < ch {
+        let pad_start = scaled_h * cw;
+        b_plane[pad_start..plane].fill(0.0);
+        g_plane[pad_start..plane].fill(0.0);
+        r_plane[pad_start..plane].fill(0.0);
     }
 
     (scaled_w as u32, scaled_h as u32)
@@ -303,26 +336,79 @@ pub fn faces_to_rois(faces: &[YuNetFace], scaled_w: u32, scaled_h: u32) -> Vec<T
 
 #[cfg(feature = "ort-cpu")]
 mod runtime {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
     use ort::environment::Environment;
+    use ort::session::builder::GraphOptimizationLevel;
     use ort::session::Session;
     use ort::value::TensorRef;
 
     use super::{
-        decode_stride_outputs, faces_to_rois, nms_faces, preprocess_rgb_letterbox_bgr_nchw,
-        YuNetFace,
+        decode_stride_outputs, faces_to_rois, nms_faces,
+        preprocess_rgb_letterbox_bgr_nchw_with_lut, YuNetFace,
     };
+    use crate::onnx_shape::patch_yunet_input_shape;
     use crate::MlError;
+    use camguard_core::config::ComputeDevice;
     use camguard_core::roi::TrackedRoi;
 
     static ORT_ENV: OnceLock<Result<Environment, String>> = OnceLock::new();
 
+    #[cfg(target_os = "windows")]
+    fn preload_directml_if_present(ort_lib_path: &Path) {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut core::ffi::c_void;
+        }
+
+        let Some(dir) = ort_lib_path.parent() else {
+            return;
+        };
+        let dml_path = dir.join("DirectML.dll");
+        if !dml_path.is_file() {
+            return;
+        }
+        let abs_path = if dml_path.is_absolute() {
+            dml_path
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(dml_path)
+        } else {
+            dml_path
+        };
+        let wide: Vec<u16> = abs_path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // Intentionally keep the HMODULE loaded for the lifetime of the process so
+        // onnxruntime.dll resolves DirectML.dll to this modern copy instead of System32's v1.0.
+        let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if handle.is_null() {
+            tracing::warn!(
+                path = %abs_path.display(),
+                error = %std::io::Error::last_os_error(),
+                "Failed to preload DirectML.dll"
+            );
+        } else {
+            tracing::info!(path = %abs_path.display(), "Preloaded DirectML.dll");
+        }
+    }
+
     fn shared_ort_env(ort_lib_path: &Path) -> Result<&'static Environment, MlError> {
         let res = ORT_ENV.get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            preload_directml_if_present(ort_lib_path);
+
             ort::init_from(ort_lib_path)
-                .map_err(|e| format!("failed to load ONNX Runtime from {}: {e}", ort_lib_path.display()))?
+                .map_err(|e| {
+                    format!(
+                        "failed to load ONNX Runtime from {}: {e}",
+                        ort_lib_path.display()
+                    )
+                })?
                 .build()
                 .map_err(|e| format!("ort environment init failed: {e}"))
         });
@@ -332,44 +418,210 @@ mod runtime {
         }
     }
 
-    /// ONNX Runtime wrapper around OpenCV YuNet (`face_detection_yunet_2023mar_int8.onnx`).
+    #[derive(Debug, Clone)]
+    enum ActiveBackend {
+        Cpu,
+        DirectMl,
+        CpuFallback(String),
+    }
+
+    fn round_dims_32(target_w: u32, target_h: u32) -> (u32, u32) {
+        let w = target_w.max(160).div_ceil(32) * 32;
+        let h = target_h.max(128).div_ceil(32) * 32;
+        (w, h)
+    }
+
+    fn build_base_builder(env: &Environment) -> Result<ort::session::builder::SessionBuilder, MlError> {
+        Session::builder(env)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_optimization_level(GraphOptimizationLevel::All)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_intra_threads(1)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_inter_threads(1)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_inter_op_spinning(false)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_parallel_execution(false)
+            .map_err(|e| MlError::Runtime(e.to_string()))
+    }
+
+    fn build_cpu_session(env: &Environment, model_bytes: &[u8]) -> Result<Session, MlError> {
+        build_base_builder(env)?
+            .commit_from_memory(model_bytes)
+            .map_err(|e| MlError::Runtime(e.to_string()))
+    }
+
+    #[cfg(all(target_os = "windows", feature = "directml"))]
+    fn build_directml_session(env: &Environment, model_bytes: &[u8]) -> Result<Session, MlError> {
+        use ort::ep::directml::{DeviceFilter, PerformancePreference};
+
+        let first = (|| -> Result<Session, MlError> {
+            let ep = ort::ep::DirectML::default()
+                .with_performance_preference(PerformancePreference::HighPerformance)
+                .with_device_filter(DeviceFilter::Gpu)
+                .build()
+                .error_on_failure();
+            build_base_builder(env)?
+                .with_memory_pattern(false)
+                .map_err(|e| MlError::Runtime(e.to_string()))?
+                .with_execution_providers([ep])
+                .map_err(|e| MlError::Runtime(e.to_string()))?
+                .commit_from_memory(model_bytes)
+                .map_err(|e| MlError::Runtime(e.to_string()))
+        })();
+
+        if first.is_ok() {
+            return first;
+        }
+        let first_err = first.err().unwrap();
+        tracing::warn!(
+            error = %first_err,
+            "DirectML HighPerformance GPU selection failed; retrying with device_id=0"
+        );
+
+        let ep0 = ort::ep::DirectML::default()
+            .with_device_id(0)
+            .build()
+            .error_on_failure();
+        build_base_builder(env)?
+            .with_memory_pattern(false)
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .with_execution_providers([ep0])
+            .map_err(|e| MlError::Runtime(e.to_string()))?
+            .commit_from_memory(model_bytes)
+            .map_err(|e| MlError::Runtime(e.to_string()))
+    }
+
+    /// ONNX Runtime wrapper around OpenCV YuNet (`face_detection_yunet_2023mar.onnx`)
+    /// with dynamic input shape patching, zero-spin CPU execution, and optional DirectML GPU offload.
     pub struct YuNetDetector {
-        session: Session,
+        model_bytes: Vec<u8>,
+        ort_lib_path: PathBuf,
+        session: Option<Session>,
         input_name: String,
-        fixed_dims: Option<(u32, u32)>,
+        active_dims: (u32, u32),
+        requested_device: ComputeDevice,
+        active_backend: ActiveBackend,
         input_buf: Vec<f32>,
+        x_lut: Vec<(usize, usize, f32, f32)>,
+        last_src_dims: (u32, u32),
     }
 
     impl YuNetDetector {
-        pub fn load(model_path: &Path, ort_lib_path: &Path) -> Result<Self, MlError> {
-            let env = shared_ort_env(ort_lib_path)?;
-            let session = Session::builder(env)
-                .map_err(|e| MlError::Runtime(e.to_string()))?
-                .with_intra_threads(2)
-                .map_err(|e| MlError::Runtime(e.to_string()))?
-                .commit_from_file(model_path)
-                .map_err(|e| MlError::Runtime(e.to_string()))?;
+        pub fn load(
+            model_path: &Path,
+            ort_lib_path: &Path,
+            initial_device: ComputeDevice,
+            initial_w: u32,
+            initial_h: u32,
+        ) -> Result<Self, MlError> {
+            let model_bytes = std::fs::read(model_path)?;
+            let _ = shared_ort_env(ort_lib_path)?;
 
-            let (input_name, fixed_dims) = if let Some(input) = session.inputs().first() {
-                let name = input.name().to_owned();
-                let dims = input.dtype().tensor_shape().and_then(|shape| {
-                    if shape.len() == 4 && shape[2] > 0 && shape[3] > 0 {
-                        Some((shape[3] as u32, shape[2] as u32))
-                    } else {
-                        None
+            let mut det = Self {
+                model_bytes,
+                ort_lib_path: ort_lib_path.to_path_buf(),
+                session: None,
+                input_name: "input".to_owned(),
+                active_dims: (0, 0),
+                requested_device: initial_device,
+                active_backend: ActiveBackend::Cpu,
+                input_buf: Vec::new(),
+                x_lut: Vec::new(),
+                last_src_dims: (0, 0),
+            };
+            let (pad_w, pad_h) = round_dims_32(initial_w, initial_h);
+            det.build_session(pad_w, pad_h, initial_device)?;
+            Ok(det)
+        }
+
+        pub fn backend_label(&self) -> String {
+            let (w, h) = self.active_dims;
+            match &self.active_backend {
+                ActiveBackend::Cpu => format!("YuNet · CPU {w}x{h}"),
+                ActiveBackend::DirectMl => format!("YuNet · GPU (DirectML) {w}x{h}"),
+                ActiveBackend::CpuFallback(reason) => {
+                    tracing::debug!(reason = %reason, "Running on CPU fallback");
+                    format!("YuNet · CPU fallback {w}x{h}")
+                }
+            }
+        }
+
+        pub fn ensure_backend(
+            &mut self,
+            target_w: u32,
+            target_h: u32,
+            device: ComputeDevice,
+        ) -> Result<bool, MlError> {
+            let (pad_w, pad_h) = round_dims_32(target_w, target_h);
+            if self.session.is_some()
+                && (pad_w, pad_h) == self.active_dims
+                && device == self.requested_device
+            {
+                return Ok(false);
+            }
+            self.build_session(pad_w, pad_h, device)?;
+            Ok(true)
+        }
+
+        fn build_session(
+            &mut self,
+            pad_w: u32,
+            pad_h: u32,
+            want_device: ComputeDevice,
+        ) -> Result<(), MlError> {
+            let env = shared_ort_env(&self.ort_lib_path)?;
+            let patched = patch_yunet_input_shape(&self.model_bytes, pad_w, pad_h)?;
+
+            // Drop the previous session first to release GPU/CPU buffers cleanly.
+            self.session = None;
+
+            let (session, backend) = match want_device {
+                ComputeDevice::Cpu => (build_cpu_session(env, &patched)?, ActiveBackend::Cpu),
+                ComputeDevice::Gpu => {
+                    #[cfg(all(target_os = "windows", feature = "directml"))]
+                    {
+                        match build_directml_session(env, &patched) {
+                            Ok(s) => (s, ActiveBackend::DirectMl),
+                            Err(err) => {
+                                let msg = err.to_string();
+                                tracing::warn!(
+                                    error = %msg,
+                                    "DirectML unavailable; falling back to CPU"
+                                );
+                                (
+                                    build_cpu_session(env, &patched)?,
+                                    ActiveBackend::CpuFallback(msg),
+                                )
+                            }
+                        }
                     }
-                });
-                (name, dims)
-            } else {
-                ("input".to_owned(), None)
+                    #[cfg(not(all(target_os = "windows", feature = "directml")))]
+                    {
+                        (
+                            build_cpu_session(env, &patched)?,
+                            ActiveBackend::CpuFallback("DirectML is Windows-only".to_owned()),
+                        )
+                    }
+                }
             };
 
-            Ok(Self {
-                session,
-                input_name,
-                fixed_dims,
-                input_buf: Vec::new(),
-            })
+            if let Some(input) = session.inputs().first() {
+                self.input_name = input.name().to_owned();
+            }
+
+            self.active_dims = (pad_w, pad_h);
+            self.requested_device = want_device;
+            self.active_backend = backend;
+            self.x_lut.clear();
+            self.last_src_dims = (0, 0);
+            self.session = Some(session);
+
+            tracing::info!(backend = %self.backend_label(), "YuNet session initialized");
+            Ok(())
         }
 
         pub fn detect(
@@ -379,26 +631,27 @@ mod runtime {
             src_h: u32,
             target_w: u32,
             target_h: u32,
-        ) -> Result<Vec<TrackedRoi>, MlError> {
+            device: ComputeDevice,
+        ) -> Result<(Vec<TrackedRoi>, bool), MlError> {
             if src_w == 0 || src_h == 0 || rgb.len() != (src_w as usize) * (src_h as usize) * 3 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             }
 
-            let (pad_w, pad_h) = if let Some((fw, fh)) = self.fixed_dims {
-                (fw, fh)
-            } else {
-                let w = target_w.max(160).div_ceil(32) * 32;
-                let h = target_h.max(128).div_ceil(32) * 32;
-                (w, h)
-            };
+            let switched = self.ensure_backend(target_w, target_h, device)?;
+            let (pad_w, pad_h) = self.active_dims;
+            if self.last_src_dims != (src_w, src_h) {
+                self.x_lut.clear();
+                self.last_src_dims = (src_w, src_h);
+            }
 
-            let (scaled_w, scaled_h) = preprocess_rgb_letterbox_bgr_nchw(
+            let (scaled_w, scaled_h) = preprocess_rgb_letterbox_bgr_nchw_with_lut(
                 rgb,
                 src_w,
                 src_h,
                 pad_w,
                 pad_h,
                 &mut self.input_buf,
+                &mut self.x_lut,
             );
 
             let input_tensor = TensorRef::from_array_view((
@@ -407,8 +660,12 @@ mod runtime {
             ))
             .map_err(|e| MlError::Runtime(e.to_string()))?;
 
-            let outputs = self
+            let session = self
                 .session
+                .as_mut()
+                .ok_or_else(|| MlError::Runtime("YuNet session not initialized".to_owned()))?;
+
+            let outputs = session
                 .run(ort::inputs![self.input_name.as_str() => input_tensor])
                 .map_err(|e| MlError::Runtime(e.to_string()))?;
 
@@ -459,7 +716,7 @@ mod runtime {
             }
 
             let faces = nms_faces(candidates, 0.30);
-            Ok(faces_to_rois(&faces, scaled_w, scaled_h))
+            Ok((faces_to_rois(&faces, scaled_w, scaled_h), switched))
         }
     }
 }

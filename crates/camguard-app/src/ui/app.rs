@@ -12,7 +12,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
-use camguard_core::config::{AppConfig, Intensity, PerformancePreset};
+use camguard_core::config::{AppConfig, ComputeDevice, Intensity, PerformancePreset};
 use camguard_core::defenses::DefenseId;
 use camguard_core::roi::RoiKind;
 use camguard_core::telemetry::{SharedTelemetry, TelemetrySnapshot};
@@ -55,6 +55,8 @@ pub struct CamGuardApp {
     pid: Option<Pid>,
     last_sys_refresh: Instant,
     cpu_pct: f32,
+    gpu_monitor: Option<crate::ui::gpu_stats::ProcessGpuMonitor>,
+    gpu_pct: Option<f32>,
     ram_mb: u64,
     status_toast: Option<String>,
     #[cfg(target_os = "windows")]
@@ -126,6 +128,9 @@ impl CamGuardApp {
             );
         }
 
+        let gpu_monitor = crate::ui::gpu_stats::ProcessGpuMonitor::new_for_current_process();
+        let initial_gpu_pct = gpu_monitor.as_ref().map(|_| 0.0);
+
         let last_synced_paused = config.paused;
         Self {
             config,
@@ -147,6 +152,8 @@ impl CamGuardApp {
             pid,
             last_sys_refresh: Instant::now(),
             cpu_pct: 0.0,
+            gpu_monitor,
+            gpu_pct: initial_gpu_pct,
             ram_mb: 0,
             status_toast: None,
             #[cfg(target_os = "windows")]
@@ -189,6 +196,8 @@ impl CamGuardApp {
             pid: None,
             last_sys_refresh: Instant::now(),
             cpu_pct: 0.0,
+            gpu_monitor: None,
+            gpu_pct: Some(0.0),
             ram_mb: 0,
             status_toast: None,
             #[cfg(target_os = "windows")]
@@ -224,6 +233,9 @@ impl CamGuardApp {
             return;
         }
         self.last_sys_refresh = Instant::now();
+        if let Some(mon) = &mut self.gpu_monitor {
+            self.gpu_pct = Some(mon.sample_pct());
+        }
         if let Some(p) = self.pid {
             self.sys.refresh_processes_specifics(
                 ProcessesToUpdate::Some(&[p]),
@@ -234,9 +246,11 @@ impl CamGuardApp {
                 let ncpus = self.sys.cpus().len().max(1) as f32;
                 self.cpu_pct = proc_info.cpu_usage() / ncpus;
                 self.ram_mb = proc_info.memory() / (1024 * 1024);
-                self.runtime
-                    .telemetry()
-                    .set_resource_usage(self.cpu_pct, self.ram_mb as u32);
+                self.runtime.telemetry().set_resource_usage(
+                    self.cpu_pct,
+                    self.gpu_pct,
+                    self.ram_mb as u32,
+                );
             }
         }
     }
@@ -472,14 +486,25 @@ impl CamGuardApp {
             )
             .show(ctx, |ui| {
                 centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
-                    let footer_text = format!(
-                        "{:.1} FPS · {:.2} ms · CPU {:.1}% · {} MB · dropped {}",
-                        snap.fps,
-                        snap.frame_time_ms,
-                        self.cpu_pct,
-                        self.ram_mb,
-                        snap.frames_dropped
-                    );
+                    let footer_text = match self.gpu_pct {
+                        Some(gpu) => format!(
+                            "{:.1} FPS · {:.2} ms · CPU {:.1}% · GPU {:.1}% · {} MB · dropped {}",
+                            snap.fps,
+                            snap.frame_time_ms,
+                            self.cpu_pct,
+                            gpu,
+                            self.ram_mb,
+                            snap.frames_dropped
+                        ),
+                        None => format!(
+                            "{:.1} FPS · {:.2} ms · CPU {:.1}% · {} MB · dropped {}",
+                            snap.fps,
+                            snap.frame_time_ms,
+                            self.cpu_pct,
+                            self.ram_mb,
+                            snap.frames_dropped
+                        ),
+                    };
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(&footer_text)
@@ -688,6 +713,109 @@ impl CamGuardApp {
                                                 }
                                             }
                                         });
+
+                                        ui.add_space(8.0);
+                                        split_row(
+                                            ui,
+                                            26.0,
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let gpu_supported = cfg!(target_os = "windows");
+                                                for dev in [ComputeDevice::Gpu, ComputeDevice::Cpu]
+                                                {
+                                                    let selected = self.config.compute_device == dev;
+                                                    let enabled = dev == ComputeDevice::Cpu
+                                                        || gpu_supported;
+                                                    let (label, tip) = match dev {
+                                                        ComputeDevice::Cpu => (
+                                                            "CPU",
+                                                            "Run face detection on CPU (low power, no spin-wait)",
+                                                        ),
+                                                        ComputeDevice::Gpu => {
+                                                            if gpu_supported {
+                                                                (
+                                                                    "GPU",
+                                                                    "Offload face detection to GPU via DirectML (Windows DX12)",
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    "GPU",
+                                                                    "DirectML GPU offloading is available on Windows",
+                                                                )
+                                                            }
+                                                        }
+                                                    };
+                                                    let (fill, stroke, text_col) = if selected {
+                                                        (
+                                                            egui::Color32::from_rgb(16, 185, 129),
+                                                            egui::Stroke::new(
+                                                                1.0,
+                                                                egui::Color32::from_rgb(
+                                                                    52, 211, 153,
+                                                                ),
+                                                            ),
+                                                            egui::Color32::from_rgb(10, 20, 16),
+                                                        )
+                                                    } else {
+                                                        (
+                                                            egui::Color32::from_rgb(31, 41, 55),
+                                                            egui::Stroke::new(
+                                                                1.0,
+                                                                egui::Color32::from_rgb(
+                                                                    51, 65, 85,
+                                                                ),
+                                                            ),
+                                                            egui::Color32::from_rgb(203, 213, 225),
+                                                        )
+                                                    };
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(label)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(text_col),
+                                                    )
+                                                    .fill(fill)
+                                                    .stroke(stroke)
+                                                    .corner_radius(5.0)
+                                                    .min_size(egui::vec2(52.0, 24.0));
+                                                    if ui
+                                                        .add_enabled(enabled, btn)
+                                                        .on_hover_cursor(
+                                                            egui::CursorIcon::PointingHand,
+                                                        )
+                                                        .on_hover_text(tip)
+                                                        .clicked()
+                                                        && !selected
+                                                    {
+                                                        self.config.compute_device = dev;
+                                                        self.config_dirty = true;
+                                                        self.runtime.send(
+                                                            RuntimeCommand::SetComputeDevice(dev),
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new("AI Engine")
+                                                        .strong()
+                                                        .size(13.5),
+                                                );
+                                                if !snap.ml_status.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(&snap.ml_status)
+                                                                .small()
+                                                                .color(egui::Color32::from_rgb(
+                                                                    148, 163, 184,
+                                                                )),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(&snap.ml_status);
+                                                }
+                                            },
+                                        );
                                     });
 
                                     ui.add_space(8.0);
@@ -1397,8 +1525,12 @@ impl CamGuardApp {
                                                 } else {
                                                     format!(" | {}", snap.ml_status)
                                                 };
+                                                let gpu_suffix = match self.gpu_pct {
+                                                    Some(gpu) => format!(" | GPU {gpu:.1}%"),
+                                                    None => String::new(),
+                                                };
                                                 let hud_text = format!(
-                                                    "{state_tag} | {}x{} | {:.1} FPS ({:.2} ms) | CPU {:.1}% | RAM {} MB | ROIs: {}{ml_suffix}",
+                                                    "{state_tag} | {}x{} | {:.1} FPS ({:.2} ms) | CPU {:.1}%{gpu_suffix} | RAM {} MB | ROIs: {}{ml_suffix}",
                                                     snap.width,
                                                     snap.height,
                                                     snap.fps,

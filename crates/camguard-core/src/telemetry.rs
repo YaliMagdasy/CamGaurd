@@ -40,6 +40,7 @@ pub struct TelemetrySnapshot {
     pub width: u32,
     pub height: u32,
     pub cpu_pct: f32,
+    pub gpu_pct: Option<f32>,
     pub ram_mb: u32,
     pub frames_total: u64,
     pub frames_dropped: u64,
@@ -54,8 +55,10 @@ pub struct TelemetrySnapshot {
     pub ml_status: String,
 }
 
+const GPU_UNAVAILABLE: u32 = u32::MAX;
+
 /// Thread-safe runtime telemetry shared between Thread 1 and the UI thread.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SharedTelemetry {
     paused: AtomicBool,
     fps_x10: AtomicU32,
@@ -63,10 +66,29 @@ pub struct SharedTelemetry {
     width: AtomicU32,
     height: AtomicU32,
     cpu_pct_x10: AtomicU32,
+    gpu_pct_x10: AtomicU32,
     ram_mb: AtomicU32,
     frames_total: AtomicU64,
     frames_dropped: AtomicU64,
     strings: Mutex<StatusStrings>,
+}
+
+impl Default for SharedTelemetry {
+    fn default() -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            fps_x10: AtomicU32::new(0),
+            frame_time_us: AtomicU32::new(0),
+            width: AtomicU32::new(0),
+            height: AtomicU32::new(0),
+            cpu_pct_x10: AtomicU32::new(0),
+            gpu_pct_x10: AtomicU32::new(GPU_UNAVAILABLE),
+            ram_mb: AtomicU32::new(0),
+            frames_total: AtomicU64::new(0),
+            frames_dropped: AtomicU64::new(0),
+            strings: Mutex::new(StatusStrings::default()),
+        }
+    }
 }
 
 impl SharedTelemetry {
@@ -92,9 +114,14 @@ impl SharedTelemetry {
         self.frame_time_us.store(us, Ordering::Relaxed);
     }
 
-    pub fn set_resource_usage(&self, cpu_pct: f32, ram_mb: u32) {
+    pub fn set_resource_usage(&self, cpu_pct: f32, gpu_pct: Option<f32>, ram_mb: u32) {
         self.cpu_pct_x10
             .store((cpu_pct.max(0.0) * 10.0).round() as u32, Ordering::Relaxed);
+        let gpu_raw = match gpu_pct {
+            Some(g) => (g.clamp(0.0, 100.0) * 10.0).round() as u32,
+            None => GPU_UNAVAILABLE,
+        };
+        self.gpu_pct_x10.store(gpu_raw, Ordering::Relaxed);
         self.ram_mb.store(ram_mb, Ordering::Relaxed);
     }
 
@@ -144,6 +171,10 @@ impl SharedTelemetry {
             width: self.width.load(Ordering::Relaxed),
             height: self.height.load(Ordering::Relaxed),
             cpu_pct: self.cpu_pct_x10.load(Ordering::Relaxed) as f32 / 10.0,
+            gpu_pct: match self.gpu_pct_x10.load(Ordering::Relaxed) {
+                GPU_UNAVAILABLE => None,
+                v => Some(v as f32 / 10.0),
+            },
             ram_mb: self.ram_mb.load(Ordering::Relaxed),
             frames_total: self.frames_total.load(Ordering::Relaxed),
             frames_dropped: self.frames_dropped.load(Ordering::Relaxed),

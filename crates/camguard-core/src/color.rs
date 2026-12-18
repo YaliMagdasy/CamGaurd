@@ -41,49 +41,50 @@ pub fn rgb24_to_nv12(
         });
     }
 
-    // Y plane: process all pixels cleanly in a tight loop.
-    for (src, y_out) in rgb.chunks_exact(3).zip(y_dst.iter_mut()) {
-        let r = src[0] as i32;
-        let g = src[1] as i32;
-        let b = src[2] as i32;
-        let y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16).clamp(0, 255);
-        *y_out = y as u8;
-    }
-
-    // UV plane: 2x2 subsampling, interleaved [U, V] per 2x2 block.
+    // Single-pass 2x2 traversal keeps both RGB source rows hot in L1 cache while writing Y and UV.
     let row_stride = width * 3;
     let uv_row_bytes = width;
     for by in 0..(height / 2) {
-        let row0 = &rgb[(by * 2) * row_stride..(by * 2 + 1) * row_stride];
-        let row1 = &rgb[(by * 2 + 1) * row_stride..(by * 2 + 2) * row_stride];
+        let r0_idx = by * 2;
+        let row0 = &rgb[r0_idx * row_stride..(r0_idx + 1) * row_stride];
+        let row1 = &rgb[(r0_idx + 1) * row_stride..(r0_idx + 2) * row_stride];
+        let (y_row0, y_row1) = y_dst[r0_idx * width..(r0_idx + 2) * width].split_at_mut(width);
         let uv_row = &mut uv_dst[by * uv_row_bytes..(by + 1) * uv_row_bytes];
 
         for bx in 0..(width / 2) {
             let i0 = bx * 6;
-            let r = (row0[i0] as i32
-                + row0[i0 + 3] as i32
-                + row1[i0] as i32
-                + row1[i0 + 3] as i32
-                + 2)
-                >> 2;
-            let g = (row0[i0 + 1] as i32
-                + row0[i0 + 4] as i32
-                + row1[i0 + 1] as i32
-                + row1[i0 + 4] as i32
-                + 2)
-                >> 2;
-            let b = (row0[i0 + 2] as i32
-                + row0[i0 + 5] as i32
-                + row1[i0 + 2] as i32
-                + row1[i0 + 5] as i32
-                + 2)
-                >> 2;
+            let x0 = bx * 2;
+
+            let r00 = row0[i0] as i32;
+            let g00 = row0[i0 + 1] as i32;
+            let b00 = row0[i0 + 2] as i32;
+            let r01 = row0[i0 + 3] as i32;
+            let g01 = row0[i0 + 4] as i32;
+            let b01 = row0[i0 + 5] as i32;
+
+            let r10 = row1[i0] as i32;
+            let g10 = row1[i0 + 1] as i32;
+            let b10 = row1[i0 + 2] as i32;
+            let r11 = row1[i0 + 3] as i32;
+            let g11 = row1[i0 + 4] as i32;
+            let b11 = row1[i0 + 5] as i32;
+
+            y_row0[x0] = (((66 * r00 + 129 * g00 + 25 * b00 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row0[x0 + 1] =
+                (((66 * r01 + 129 * g01 + 25 * b01 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row1[x0] = (((66 * r10 + 129 * g10 + 25 * b10 + 128) >> 8) + 16).clamp(0, 255) as u8;
+            y_row1[x0 + 1] =
+                (((66 * r11 + 129 * g11 + 25 * b11 + 128) >> 8) + 16).clamp(0, 255) as u8;
+
+            let r = (r00 + r01 + r10 + r11 + 2) >> 2;
+            let g = (g00 + g01 + g10 + g11 + 2) >> 2;
+            let b = (b00 + b01 + b10 + b11 + 2) >> 2;
 
             let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255);
             let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255);
 
-            uv_row[bx * 2] = u as u8;
-            uv_row[bx * 2 + 1] = v as u8;
+            uv_row[x0] = u as u8;
+            uv_row[x0 + 1] = v as u8;
         }
     }
 

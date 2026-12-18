@@ -1,5 +1,6 @@
 pub mod catalog;
 pub mod downloader;
+pub mod onnx_shape;
 pub mod worker;
 pub mod yunet;
 

@@ -74,8 +74,28 @@ impl PerformancePreset {
     pub fn inference_size(self) -> (u32, u32) {
         match self {
             PerformancePreset::Eco => (320, 180),
-            PerformancePreset::Balanced => (320, 320),
+            PerformancePreset::Balanced => (384, 216),
             PerformancePreset::MaxPrivacy => (480, 270),
+        }
+    }
+}
+
+/// Hardware accelerator preference for background ML inference (Thread 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeDevice {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
+impl ComputeDevice {
+    pub const ALL: [ComputeDevice; 2] = [ComputeDevice::Cpu, ComputeDevice::Gpu];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ComputeDevice::Cpu => "CPU",
+            ComputeDevice::Gpu => "GPU (DirectML)",
         }
     }
 }
@@ -216,6 +236,7 @@ impl Default for HotkeyConfig {
 pub struct AppConfig {
     pub paused: bool,
     pub preset: PerformancePreset,
+    pub compute_device: ComputeDevice,
     pub camera: CameraConfig,
     pub output: OutputConfig,
     pub defenses: DefenseConfig,
@@ -282,6 +303,7 @@ mod tests {
         assert_eq!(cfg, AppConfig::default());
         assert!(!cfg.paused);
         assert_eq!(cfg.preset, PerformancePreset::Balanced);
+        assert_eq!(cfg.compute_device, ComputeDevice::Cpu);
         assert!(!cfg.defenses.lip_reading.enabled);
         assert!(cfg.defenses.reflection.enabled);
     }
@@ -292,6 +314,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         cfg.paused = true;
         cfg.preset = PerformancePreset::Eco;
+        cfg.compute_device = ComputeDevice::Gpu;
         cfg.camera.source = "index:1".to_owned();
         cfg.defenses.lip_reading.enabled = true;
         cfg.defenses.hands_keyboard.intensity = Intensity::High;
@@ -317,6 +340,7 @@ mod tests {
         let loaded = AppConfig::load_or_default(&path).unwrap();
         assert!(loaded.paused);
         assert_eq!(loaded.preset, PerformancePreset::MaxPrivacy);
+        assert_eq!(loaded.compute_device, ComputeDevice::Cpu);
         assert_eq!(loaded.camera.width, 1280);
         assert_eq!(loaded.camera.height, 720);
         assert_eq!(loaded.hotkey.toggle_pause, "Ctrl+Shift+P");

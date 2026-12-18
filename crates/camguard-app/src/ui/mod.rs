@@ -1,4 +1,5 @@
 pub mod app;
+mod gpu_stats;
 pub mod hotkey;
 pub mod icon;
 pub mod tray;

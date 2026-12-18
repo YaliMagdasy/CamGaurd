@@ -8,7 +8,7 @@ use crossbeam_channel::{unbounded, RecvTimeoutError, Sender};
 use parking_lot::Mutex;
 
 use camguard_core::config::{
-    AppConfig, CameraConfig, DefenseConfig, OutputConfig, PerformancePreset,
+    AppConfig, CameraConfig, ComputeDevice, DefenseConfig, OutputConfig, PerformancePreset,
 };
 use camguard_core::frame::{FrameMeta, PreallocatedFrame, PreviewSlot, RoiScratchpad};
 use camguard_core::pipeline::DefensePipeline;
@@ -24,6 +24,7 @@ use crate::output::{self, null_sink::NullSink, VirtualCamSink};
 pub enum RuntimeCommand {
     UpdateDefenses(DefenseConfig),
     SetPreset(PerformancePreset),
+    SetComputeDevice(ComputeDevice),
     SetCameraSource(String),
     ReconnectSink,
     SetOutputEnabled(bool),
@@ -242,6 +243,9 @@ impl LoopState {
             RuntimeCommand::SetPreset(preset) => {
                 self.config.preset = preset;
             }
+            RuntimeCommand::SetComputeDevice(device) => {
+                self.config.compute_device = device;
+            }
             RuntimeCommand::SetCameraSource(src_id) => {
                 self.config.camera.source = src_id;
                 self.open_camera(opener, telemetry);
@@ -333,7 +337,11 @@ fn run_realtime_loop<F>(
     };
 
     let worker = if enable_ml {
-        InferenceWorker::spawn(resolve_model_dir())
+        InferenceWorker::spawn(
+            resolve_model_dir(),
+            state.config.compute_device,
+            state.config.preset.inference_size(),
+        )
     } else {
         InferenceWorker::new_disabled()
     };
@@ -344,18 +352,26 @@ fn run_realtime_loop<F>(
     let empty_rois = DetectionSnapshot::default();
     let mut seq: u64 = 0;
     let mut was_ml_active = false;
-    let mut last_ml_status = String::new();
+    let mut last_status_gen = 0u64;
+    let mut last_device = state.config.compute_device;
+    let mut last_preset = state.config.preset;
 
     while !stop.load(Ordering::Relaxed) {
-        let cur_ml_status = worker.status();
-        if cur_ml_status != last_ml_status {
+        let cur_status_gen = worker.status_generation();
+        if cur_status_gen != last_status_gen {
+            let cur_ml_status = worker.status();
             telemetry.set_ml_status(&cur_ml_status);
-            last_ml_status = cur_ml_status;
+            last_status_gen = cur_status_gen;
         }
 
         // 1. Drain UI/hotkey commands without blocking.
         while let Ok(cmd) = cmd_rx.try_recv() {
             state.handle_command(cmd, &mut opener, &telemetry);
+        }
+        if state.config.compute_device != last_device || state.config.preset != last_preset {
+            last_device = state.config.compute_device;
+            last_preset = state.config.preset;
+            worker.reconfigure(last_device, last_preset.inference_size());
         }
 
         // 2. If no camera is connected, wait for commands without burning CPU.
@@ -450,7 +466,14 @@ fn run_realtime_loop<F>(
             let stride = state.config.preset.inference_stride().max(1) as u64;
             if seq == 1 || seq.is_multiple_of(stride) {
                 let (iw, ih) = state.config.preset.inference_size();
-                worker.try_submit_frame(state.frame.as_slice(), state.w, state.h, iw, ih);
+                worker.try_submit_frame(
+                    state.frame.as_slice(),
+                    state.w,
+                    state.h,
+                    iw,
+                    ih,
+                    state.config.compute_device,
+                );
             }
             let rois = worker.latest_detections();
             pipeline.process(

@@ -5,6 +5,8 @@ use crate::catalog::{ModelSpec, MODEL_CATALOG};
 use crate::MlError;
 
 const ORT_VERSION: &str = "1.22.0";
+#[cfg(target_os = "windows")]
+const ORT_DML_VERSION: &str = "1.22.1";
 
 #[cfg(target_os = "windows")]
 const ORT_LIB_NAME: &str = "onnxruntime.dll";
@@ -14,11 +16,82 @@ const ORT_LIB_NAME: &str = "libonnxruntime.so";
 const ORT_LIB_NAME: &str = "libonnxruntime.dylib";
 
 #[cfg(target_os = "windows")]
-const ORT_WIN_URL: &str =
-    "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-1.22.0.zip";
+const ORT_WIN_DML_URL: &str =
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.22.1/microsoft.ml.onnxruntime.directml.1.22.1.nupkg";
+#[cfg(target_os = "windows")]
+const DIRECTML_VERSION: &str = "1.15.4";
+#[cfg(target_os = "windows")]
+const DIRECTML_NUPKG_URL: &str =
+    "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg";
+#[cfg(target_os = "windows")]
+const DIRECTML_LIB_NAME: &str = "DirectML.dll";
 #[cfg(target_os = "linux")]
 const ORT_LINUX_URL: &str =
     "https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-linux-x64-1.22.0.tgz";
+
+/// Look for a modern `DirectML.dll` (1.15.x, >5 MB) in `dir` or next to the executable.
+#[cfg(target_os = "windows")]
+pub fn find_existing_directml(dir: &Path) -> Option<PathBuf> {
+    let is_valid = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && m.len() > 5_000_000)
+            .unwrap_or(false)
+    };
+    let in_dir = dir.join(DIRECTML_LIB_NAME);
+    if is_valid(&in_dir) {
+        return Some(in_dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            let beside_exe = exe_dir.join(DIRECTML_LIB_NAME);
+            if is_valid(&beside_exe) {
+                return Some(beside_exe);
+            }
+        }
+    }
+    None
+}
+
+/// Ensure modern `DirectML.dll` (1.15.4) exists locally by extracting only `bin/x64-win/DirectML.dll`
+/// (~9.3 MB compressed) from Microsoft's NuGet package using HTTP Range requests.
+#[cfg(target_os = "windows")]
+pub fn ensure_directml(dir: &Path) -> Result<PathBuf, MlError> {
+    if let Some(existing) = find_existing_directml(dir) {
+        return Ok(existing);
+    }
+    #[cfg(feature = "downloader")]
+    {
+        fs::create_dir_all(dir)?;
+        tracing::info!(
+            version = DIRECTML_VERSION,
+            url = DIRECTML_NUPKG_URL,
+            "Downloading DirectML.dll via HTTP Range"
+        );
+        let bytes = download_zip_entry_range(DIRECTML_NUPKG_URL, "bin/x64-win/DirectML.dll")?;
+        let out_path = dir.join(DIRECTML_LIB_NAME);
+        write_atomic(&out_path, &bytes)?;
+        tracing::info!(
+            path = %out_path.display(),
+            bytes = bytes.len(),
+            "DirectML.dll ready"
+        );
+        Ok(out_path)
+    }
+    #[cfg(not(feature = "downloader"))]
+    {
+        let _ = (DIRECTML_VERSION, DIRECTML_NUPKG_URL);
+        Err(MlError::NotImplemented("downloader feature is disabled"))
+    }
+}
+
+/// Check whether a Windows `onnxruntime.dll` exports the DirectML execution provider API.
+#[cfg(target_os = "windows")]
+pub fn dll_supports_directml(path: &Path) -> bool {
+    const MARKER: &[u8] = b"OrtSessionOptionsAppendExecutionProvider_DML";
+    fs::read(path)
+        .map(|bytes| bytes.windows(MARKER.len()).any(|w| w == MARKER))
+        .unwrap_or(false)
+}
 
 /// Look for an existing real ONNX Runtime shared library in `dir` or next to the executable.
 ///
@@ -49,10 +122,24 @@ fn is_valid_ort_lib(path: &Path) -> bool {
 }
 
 /// Ensure the ONNX Runtime shared library exists locally, downloading Microsoft's official
-/// release archive into `dir` if missing.
+/// release archive into `dir` if missing (or upgrading CPU-only Windows DLL to DirectML).
 pub fn ensure_onnxruntime(dir: &Path) -> Result<PathBuf, MlError> {
-    if let Some(existing) = find_existing_onnxruntime(dir) {
-        return Ok(existing);
+    let existing = find_existing_onnxruntime(dir);
+    if let Some(ref path) = existing {
+        #[cfg(target_os = "windows")]
+        {
+            if dll_supports_directml(path) {
+                return Ok(path.clone());
+            }
+            tracing::info!(
+                path = %path.display(),
+                "Existing onnxruntime.dll lacks DirectML; attempting upgrade"
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Ok(path.clone());
+        }
     }
 
     #[cfg(feature = "downloader")]
@@ -61,39 +148,63 @@ pub fn ensure_onnxruntime(dir: &Path) -> Result<PathBuf, MlError> {
 
         #[cfg(target_os = "windows")]
         {
+            let _ = ORT_VERSION;
             tracing::info!(
-                version = ORT_VERSION,
-                url = ORT_WIN_URL,
-                "Downloading ONNX Runtime"
+                version = ORT_DML_VERSION,
+                url = ORT_WIN_DML_URL,
+                "Downloading ONNX Runtime (DirectML)"
             );
-            let mut resp = ureq::get(ORT_WIN_URL)
-                .call()
-                .map_err(|e| MlError::Download(format!("onnxruntime: {e}")))?;
-            let zip_bytes = resp
-                .body_mut()
-                .with_config()
-                .limit(128 * 1024 * 1024)
-                .read_to_vec()
-                .map_err(|e| MlError::Download(format!("onnxruntime: {e}")))?;
+            let download_res = (|| -> Result<PathBuf, MlError> {
+                let mut resp = ureq::get(ORT_WIN_DML_URL)
+                    .call()
+                    .map_err(|e| MlError::Download(format!("onnxruntime-directml: {e}")))?;
+                let zip_bytes = resp
+                    .body_mut()
+                    .with_config()
+                    .limit(128 * 1024 * 1024)
+                    .read_to_vec()
+                    .map_err(|e| MlError::Download(format!("onnxruntime-directml: {e}")))?;
 
-            let dll_bytes = extract_zip_entry(&zip_bytes, "/lib/onnxruntime.dll")?
-                .ok_or_else(|| {
-                    MlError::Download("onnxruntime.dll missing from archive".to_owned())
-                })?;
-            write_atomic(&dir.join(ORT_LIB_NAME), &dll_bytes)?;
+                let dll_bytes =
+                    extract_zip_entry(&zip_bytes, "runtimes/win-x64/native/onnxruntime.dll")?
+                        .ok_or_else(|| {
+                            MlError::Download(
+                                "runtimes/win-x64/native/onnxruntime.dll missing from archive"
+                                    .to_owned(),
+                            )
+                        })?;
+                let out_path = dir.join(ORT_LIB_NAME);
+                write_atomic(&out_path, &dll_bytes)?;
 
-            if let Ok(Some(shared_bytes)) =
-                extract_zip_entry(&zip_bytes, "/lib/onnxruntime_providers_shared.dll")
-            {
-                let _ = write_atomic(
-                    &dir.join("onnxruntime_providers_shared.dll"),
-                    &shared_bytes,
-                );
-            }
+                if let Ok(Some(shared_bytes)) = extract_zip_entry(
+                    &zip_bytes,
+                    "runtimes/win-x64/native/onnxruntime_providers_shared.dll",
+                ) {
+                    let _ = write_atomic(
+                        &dir.join("onnxruntime_providers_shared.dll"),
+                        &shared_bytes,
+                    );
+                }
 
-            let out_path = dir.join(ORT_LIB_NAME);
-            tracing::info!(path = %out_path.display(), "ONNX Runtime ready");
-            Ok(out_path)
+                tracing::info!(path = %out_path.display(), "ONNX Runtime (DirectML) ready");
+                Ok(out_path)
+            })();
+
+            return match download_res {
+                Ok(p) => Ok(p),
+                Err(err) => {
+                    if let Some(fallback) = existing {
+                        tracing::warn!(
+                            error = %err,
+                            fallback = %fallback.display(),
+                            "DirectML upgrade failed; falling back to existing CPU-only onnxruntime.dll"
+                        );
+                        Ok(fallback)
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
         }
 
         #[cfg(target_os = "linux")]
@@ -137,6 +248,9 @@ pub fn ensure_onnxruntime(dir: &Path) -> Result<PathBuf, MlError> {
     #[cfg(not(feature = "downloader"))]
     {
         let _ = ORT_VERSION;
+        if let Some(fallback) = existing {
+            return Ok(fallback);
+        }
         Err(MlError::NotImplemented("downloader feature is disabled"))
     }
 }
@@ -221,7 +335,23 @@ fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), MlError> {
         .unwrap_or("asset.bin");
     let tmp = dest.with_file_name(format!("{file_name}.tmp"));
     fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, dest)?;
+    if let Err(rename_err) = fs::rename(&tmp, dest) {
+        #[cfg(target_os = "windows")]
+        {
+            if let Err(copy_err) = fs::copy(&tmp, dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(MlError::Io(copy_err));
+            }
+            let _ = fs::remove_file(&tmp);
+            let _ = rename_err;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(MlError::Io(rename_err));
+        }
+    }
     Ok(())
 }
 
@@ -243,6 +373,140 @@ fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, MlError> {
         .try_into()
         .map_err(|_| MlError::Download("truncated zip header".to_owned()))?;
     Ok(u32::from_le_bytes(slice))
+}
+
+#[cfg(any(all(feature = "downloader", target_os = "windows"), test))]
+struct ZipEntryLoc {
+    method: u16,
+    comp_size: u64,
+    uncomp_size: usize,
+    local_off: u64,
+}
+
+#[cfg(any(all(feature = "downloader", target_os = "windows"), test))]
+fn parse_zip_eocd(tail: &[u8]) -> Result<(u64, u64), MlError> {
+    if tail.len() < 22 {
+        return Err(MlError::Download("invalid zip tail".to_owned()));
+    }
+    let mut eocd_pos = None;
+    for pos in (0..=tail.len() - 22).rev() {
+        if tail[pos..pos + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            eocd_pos = Some(pos);
+            break;
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| MlError::Download("zip EOCD not found".to_owned()))?;
+    let cd_size = read_u32_le(tail, eocd + 12)? as u64;
+    let cd_offset = read_u32_le(tail, eocd + 16)? as u64;
+    Ok((cd_offset, cd_size))
+}
+
+#[cfg(any(all(feature = "downloader", target_os = "windows"), test))]
+fn find_cd_entry(cd: &[u8], target_entry: &str) -> Result<Option<ZipEntryLoc>, MlError> {
+    let mut cur = 0usize;
+    while cur < cd.len() {
+        if cd.get(cur..cur + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+            break;
+        }
+        let method = read_u16_le(cd, cur + 10)?;
+        let comp_size = read_u32_le(cd, cur + 20)? as u64;
+        let uncomp_size = read_u32_le(cd, cur + 24)? as usize;
+        let name_len = read_u16_le(cd, cur + 28)? as usize;
+        let extra_len = read_u16_le(cd, cur + 30)? as usize;
+        let comment_len = read_u16_le(cd, cur + 32)? as usize;
+        let local_off = read_u32_le(cd, cur + 42)? as u64;
+        let name_bytes = cd
+            .get(cur + 46..cur + 46 + name_len)
+            .ok_or_else(|| MlError::Download("truncated zip central directory name".to_owned()))?;
+        let name = std::str::from_utf8(name_bytes).unwrap_or("");
+        if name == target_entry || name.ends_with(target_entry) {
+            return Ok(Some(ZipEntryLoc {
+                method,
+                comp_size,
+                uncomp_size,
+                local_off,
+            }));
+        }
+        cur += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(None)
+}
+
+#[cfg(all(feature = "downloader", target_os = "windows"))]
+fn download_zip_entry_range(url: &str, target_entry: &str) -> Result<Vec<u8>, MlError> {
+    use std::io::Read;
+
+    let head = ureq::head(url)
+        .call()
+        .map_err(|e| MlError::Download(format!("HEAD {url}: {e}")))?;
+    let total: u64 = head
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| MlError::Download("missing Content-Length on remote archive".to_owned()))?;
+    if total < 22 {
+        return Err(MlError::Download("remote archive too small".to_owned()));
+    }
+
+    let tail_start = total.saturating_sub(65_557);
+    let tail = fetch_range(url, tail_start, total - 1, 128 * 1024)?;
+    let (cd_offset, cd_size) = parse_zip_eocd(&tail)?;
+    if cd_size == 0 || cd_size > 4 * 1024 * 1024 {
+        return Err(MlError::Download(format!("unexpected zip CD size {cd_size}")));
+    }
+
+    let cd = fetch_range(url, cd_offset, cd_offset + cd_size - 1, 4 * 1024 * 1024)?;
+    let entry = find_cd_entry(&cd, target_entry)?
+        .ok_or_else(|| MlError::Download(format!("'{target_entry}' missing from archive")))?;
+
+    let lh = fetch_range(url, entry.local_off, entry.local_off + 29, 1024)?;
+    if lh.get(0..4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
+        return Err(MlError::Download("corrupt zip local header".to_owned()));
+    }
+    let lh_name_len = read_u16_le(&lh, 26)? as u64;
+    let lh_extra_len = read_u16_le(&lh, 28)? as u64;
+    let data_start = entry.local_off + 30 + lh_name_len + lh_extra_len;
+    let comp_data = fetch_range(
+        url,
+        data_start,
+        data_start + entry.comp_size - 1,
+        32 * 1024 * 1024,
+    )?;
+
+    match entry.method {
+        0 => Ok(comp_data),
+        8 => {
+            let mut dec = flate2::read::DeflateDecoder::new(comp_data.as_slice());
+            let mut out = Vec::with_capacity(entry.uncomp_size);
+            dec.read_to_end(&mut out)
+                .map_err(|e| MlError::Download(format!("zip deflate error: {e}")))?;
+            Ok(out)
+        }
+        other => Err(MlError::Download(format!(
+            "unsupported zip compression method {other}"
+        ))),
+    }
+}
+
+#[cfg(all(feature = "downloader", target_os = "windows"))]
+fn fetch_range(url: &str, start: u64, end: u64, limit: u64) -> Result<Vec<u8>, MlError> {
+    let range = format!("bytes={start}-{end}");
+    let mut resp = ureq::get(url)
+        .header("Range", &range)
+        .call()
+        .map_err(|e| MlError::Download(format!("GET {range}: {e}")))?;
+    if resp.status().as_u16() != 206 {
+        return Err(MlError::Download(format!(
+            "server did not honor HTTP Range ({range}): HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+    resp.body_mut()
+        .with_config()
+        .limit(limit)
+        .read_to_vec()
+        .map_err(|e| MlError::Download(format!("range read ({range}): {e}")))
 }
 
 /// Extract a single file from an in-memory ZIP archive matching `suffix` (Stored=0 or Deflate=8).
@@ -463,5 +727,20 @@ mod tests {
         assert!(extract_zip_entry(&z_deflate, "/lib/missing.dll")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn parse_eocd_and_find_cd_entry_works() {
+        let data = b"directml payload bytes";
+        let zip = build_single_file_zip("bin/x64-win/DirectML.dll", data, true);
+        let (cd_off, cd_size) = parse_zip_eocd(&zip).unwrap();
+        let cd = &zip[cd_off as usize..(cd_off + cd_size) as usize];
+        let entry = find_cd_entry(cd, "bin/x64-win/DirectML.dll")
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.method, 8);
+        assert_eq!(entry.uncomp_size, data.len());
+        assert_eq!(entry.local_off, 0);
+        assert!(find_cd_entry(cd, "bin/missing.dll").unwrap().is_none());
     }
 }

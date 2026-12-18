@@ -4,6 +4,8 @@
 paused = false
 # Options: "eco" | "balanced" | "max_privacy"
 preset = "balanced"
+# Options: "cpu" | "gpu" (DirectML on Windows)
+compute_device = "cpu"
 
 [camera]
 # "auto" or "index:0", "index:1", ...

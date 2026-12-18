@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["ort-cpu", "downloader"]
+default = ["ort-cpu", "directml", "downloader"]
 ort-cpu = ["dep:ort"]
 directml = ["ort-cpu", "ort/directml"]
 cuda = ["ort-cpu", "ort/cuda"]
