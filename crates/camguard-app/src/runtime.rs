@@ -1,9 +1,11 @@
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{unbounded, RecvTimeoutError, Sender};
+use parking_lot::Mutex;
 
 use camguard_core::config::{
     AppConfig, CameraConfig, DefenseConfig, OutputConfig, PerformancePreset,
@@ -12,6 +14,7 @@ use camguard_core::frame::{FrameMeta, PreallocatedFrame, PreviewSlot, RoiScratch
 use camguard_core::pipeline::DefensePipeline;
 use camguard_core::roi::DetectionSnapshot;
 use camguard_core::telemetry::SharedTelemetry;
+use camguard_ml::worker::InferenceWorker;
 
 use crate::capture::{self, CaptureError, VideoSource};
 use crate::output::{self, null_sink::NullSink, VirtualCamSink};
@@ -33,12 +36,13 @@ pub struct RuntimeHandle {
     stop: Arc<AtomicBool>,
     preview: Arc<PreviewSlot>,
     telemetry: Arc<SharedTelemetry>,
+    latest_rois: Arc<Mutex<DetectionSnapshot>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl RuntimeHandle {
     pub fn spawn(initial_config: AppConfig, max_frames: Option<u64>) -> Self {
-        Self::spawn_with_opener_impl(initial_config, max_frames, capture::open_source)
+        Self::spawn_with_opener_impl(initial_config, max_frames, true, capture::open_source)
     }
 
     #[cfg(test)]
@@ -50,12 +54,13 @@ impl RuntimeHandle {
     where
         F: FnMut(&CameraConfig) -> Result<Box<dyn VideoSource>, CaptureError> + Send + 'static,
     {
-        Self::spawn_with_opener_impl(initial_config, max_frames, opener)
+        Self::spawn_with_opener_impl(initial_config, max_frames, false, opener)
     }
 
     fn spawn_with_opener_impl<F>(
         initial_config: AppConfig,
         max_frames: Option<u64>,
+        enable_ml: bool,
         opener: F,
     ) -> Self
     where
@@ -66,12 +71,14 @@ impl RuntimeHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let preview = Arc::new(PreviewSlot::new());
         let telemetry = Arc::new(SharedTelemetry::new());
+        let latest_rois = Arc::new(Mutex::new(DetectionSnapshot::default()));
         telemetry.set_paused(initial_config.paused);
 
         let paused_t = Arc::clone(&paused);
         let stop_t = Arc::clone(&stop);
         let preview_t = Arc::clone(&preview);
         let telemetry_t = Arc::clone(&telemetry);
+        let latest_rois_t = Arc::clone(&latest_rois);
 
         let thread = thread::Builder::new()
             .name("camguard-rt".to_owned())
@@ -79,12 +86,14 @@ impl RuntimeHandle {
                 run_realtime_loop(
                     initial_config,
                     max_frames,
+                    enable_ml,
                     opener,
                     cmd_rx,
                     paused_t,
                     stop_t,
                     preview_t,
                     telemetry_t,
+                    latest_rois_t,
                 );
             })
             .expect("failed to spawn camguard-rt thread");
@@ -95,6 +104,7 @@ impl RuntimeHandle {
             stop,
             preview,
             telemetry,
+            latest_rois,
             thread: Some(thread),
         }
     }
@@ -124,6 +134,10 @@ impl RuntimeHandle {
 
     pub fn telemetry(&self) -> &Arc<SharedTelemetry> {
         &self.telemetry
+    }
+
+    pub fn latest_rois(&self) -> DetectionSnapshot {
+        self.latest_rois.lock().clone()
     }
 
     /// Block until the worker thread exits naturally (used by `--headless-frames` and tests).
@@ -269,16 +283,35 @@ impl LoopState {
     }
 }
 
+fn resolve_model_dir() -> PathBuf {
+    let cwd_models = PathBuf::from("models");
+    if cwd_models.is_dir() {
+        return cwd_models;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("models");
+        }
+    }
+    cwd_models
+}
+
+fn any_face_defense_enabled(def: &DefenseConfig) -> bool {
+    def.reflection.enabled || def.eye_gaze.enabled || def.lip_reading.enabled
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_realtime_loop<F>(
     config: AppConfig,
     max_frames: Option<u64>,
+    enable_ml: bool,
     mut opener: F,
     cmd_rx: crossbeam_channel::Receiver<RuntimeCommand>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     preview: Arc<PreviewSlot>,
     telemetry: Arc<SharedTelemetry>,
+    latest_rois: Arc<Mutex<DetectionSnapshot>>,
 ) where
     F: FnMut(&CameraConfig) -> Result<Box<dyn VideoSource>, CaptureError>,
 {
@@ -299,13 +332,27 @@ fn run_realtime_loop<F>(
         ema_proc_us: 0.0,
     };
 
+    let worker = if enable_ml {
+        InferenceWorker::spawn(resolve_model_dir())
+    } else {
+        InferenceWorker::new_disabled()
+    };
+
     state.open_camera(&mut opener, &telemetry);
 
     let mut pipeline = DefensePipeline::new();
     let empty_rois = DetectionSnapshot::default();
     let mut seq: u64 = 0;
+    let mut was_ml_active = false;
+    let mut last_ml_status = String::new();
 
     while !stop.load(Ordering::Relaxed) {
+        let cur_ml_status = worker.status();
+        if cur_ml_status != last_ml_status {
+            telemetry.set_ml_status(&cur_ml_status);
+            last_ml_status = cur_ml_status;
+        }
+
         // 1. Drain UI/hotkey commands without blocking.
         while let Ok(cmd) = cmd_rx.try_recv() {
             state.handle_command(cmd, &mut opener, &telemetry);
@@ -313,6 +360,11 @@ fn run_realtime_loop<F>(
 
         // 2. If no camera is connected, wait for commands without burning CPU.
         if state.source.is_none() {
+            if was_ml_active {
+                worker.clear_detections();
+                latest_rois.lock().rois.clear();
+                was_ml_active = false;
+            }
             if max_frames.is_some() {
                 break;
             }
@@ -341,6 +393,9 @@ fn run_realtime_loop<F>(
                 state.sink_active_for_camera = false;
                 state.sink = Box::new(NullSink);
                 state.sink = report_no_camera(&err, &state.config.output, &telemetry);
+                worker.clear_detections();
+                latest_rois.lock().rois.clear();
+                was_ml_active = false;
             } else {
                 thread::sleep(Duration::from_millis(10));
             }
@@ -374,16 +429,42 @@ fn run_realtime_loop<F>(
             timestamp_ns,
         };
 
-        // 4. Apply defense pipeline (instant bypass if paused).
+        // 4. Submit periodic frames to Thread 2 (YuNet) & apply defense pipeline.
         let is_paused = paused.load(Ordering::Relaxed);
-        pipeline.process(
-            &mut state.frame,
-            &meta,
-            &empty_rois,
-            &state.config.defenses,
-            is_paused,
-            &mut state.scratch,
-        );
+        if is_paused || !any_face_defense_enabled(&state.config.defenses) {
+            if was_ml_active {
+                worker.clear_detections();
+                latest_rois.lock().rois.clear();
+                was_ml_active = false;
+            }
+            pipeline.process(
+                &mut state.frame,
+                &meta,
+                &empty_rois,
+                &state.config.defenses,
+                is_paused,
+                &mut state.scratch,
+            );
+        } else {
+            was_ml_active = true;
+            let stride = state.config.preset.inference_stride().max(1) as u64;
+            if seq == 1 || seq.is_multiple_of(stride) {
+                let (iw, ih) = state.config.preset.inference_size();
+                worker.try_submit_frame(state.frame.as_slice(), state.w, state.h, iw, ih);
+            }
+            let rois = worker.latest_detections();
+            pipeline.process(
+                &mut state.frame,
+                &meta,
+                &rois,
+                &state.config.defenses,
+                false,
+                &mut state.scratch,
+            );
+            if let Some(mut guard) = latest_rois.try_lock() {
+                *guard = rois;
+            }
+        }
 
         // 5. Push to virtual camera sink (never blocks on UI).
         if state.sink.is_connected() {
@@ -394,7 +475,7 @@ fn run_realtime_loop<F>(
                 timestamp_ns,
             ) {
                 let msg =
-                    format!("Virtual camera write error ({err}) — switched to preview-only");
+                    format!("Virtual camera write error ({err}) - switched to preview-only");
                 tracing::warn!("{msg}");
                 state.sink = Box::new(NullSink);
                 telemetry.set_sink_status(state.sink.name(), false, Some(msg));
@@ -454,7 +535,7 @@ fn report_standby_sink(
                 "No Virtual Camera",
                 false,
                 Some(
-                    "CamGuard Virtual Camera not installed — click 'Install Driver' below (no OBS needed)"
+                    "CamGuard Virtual Camera not installed - click 'Install Driver' below (no OBS needed)"
                         .to_owned(),
                 ),
             );
@@ -480,7 +561,7 @@ fn report_no_camera(
         CaptureError::Open(msg) => ("Camera unavailable", Some(msg.clone())),
         CaptureError::Read(_) => (
             "No camera detected",
-            Some("Camera disconnected — click Refresh to reconnect".to_owned()),
+            Some("Camera disconnected - click Refresh to reconnect".to_owned()),
         ),
     };
     telemetry.set_source_status(label, false, note);

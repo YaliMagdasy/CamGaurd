@@ -14,6 +14,7 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 
 use camguard_core::config::{AppConfig, Intensity, PerformancePreset};
 use camguard_core::defenses::DefenseId;
+use camguard_core::roi::RoiKind;
 use camguard_core::telemetry::{SharedTelemetry, TelemetrySnapshot};
 
 use crate::capture::{self, CameraDescriptor};
@@ -23,7 +24,7 @@ use crate::ui::tray::{TrayHandle, TrayMenuIds};
 use crate::ui::WindowController;
 
 const MAX_CONTENT_WIDTH: f32 = 760.0;
-const PRIORITY_COL_W: f32 = 88.0;
+const PRIORITY_COL_W: f32 = 96.0;
 
 enum UiCommand {
     SyncState,
@@ -389,9 +390,30 @@ impl CamGuardApp {
                 centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
                     split_row(
                         ui,
-                        24.0,
+                        28.0,
                         |ui| {
-                            if ui.small_button("Hide").clicked() {
+                            let quit_btn = egui::Button::new(
+                                egui::RichText::new("Quit")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(254, 226, 226)),
+                            )
+                            .fill(egui::Color32::from_rgb(127, 29, 29));
+                            if ui
+                                .add(quit_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Exit CamGuard completely")
+                                .clicked()
+                            {
+                                self.should_quit.store(true, Ordering::SeqCst);
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+
+                            if ui
+                                .small_button("Hide")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("Hide window to system tray")
+                                .clicked()
+                            {
                                 self.window.hide();
                             }
                         },
@@ -426,7 +448,7 @@ impl CamGuardApp {
                             ui.label(
                                 egui::RichText::new("CamGuard")
                                     .strong()
-                                    .size(16.0)
+                                    .size(19.0)
                                     .color(egui::Color32::WHITE),
                             );
                             ui.label(
@@ -434,29 +456,12 @@ impl CamGuardApp {
                                     .small()
                                     .color(egui::Color32::from_rgb(130, 145, 165)),
                             );
-
-                            if ui.available_width() >= 135.0 {
-                                egui::Frame::NONE
-                                    .fill(egui::Color32::from_rgb(24, 38, 48))
-                                    .corner_radius(4.0)
-                                    .inner_margin(egui::Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new("Phase 1 · Passthrough")
-                                                    .small()
-                                                    .color(egui::Color32::from_rgb(94, 234, 212)),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                            }
                         },
                     );
                 });
             });
 
-        // 2. Fixed Footer Telemetry + Quit
+        // 2. Fixed Footer Telemetry
         egui::TopBottomPanel::bottom("camguard_footer")
             .resizable(false)
             .show_separator_line(true)
@@ -467,35 +472,23 @@ impl CamGuardApp {
             )
             .show(ctx, |ui| {
                 centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
-                    split_row(
-                        ui,
-                        22.0,
-                        |ui| {
-                            if ui.small_button("Quit").clicked() {
-                                self.should_quit.store(true, Ordering::SeqCst);
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                            }
-                        },
-                        |ui| {
-                            let footer_text = format!(
-                                "{:.1} FPS · {:.2} ms · CPU {:.1}% · {} MB · dropped {}",
-                                snap.fps,
-                                snap.frame_time_ms,
-                                self.cpu_pct,
-                                self.ram_mb,
-                                snap.frames_dropped
-                            );
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&footer_text)
-                                        .small()
-                                        .color(egui::Color32::from_rgb(148, 163, 184)),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(footer_text);
-                        },
+                    let footer_text = format!(
+                        "{:.1} FPS · {:.2} ms · CPU {:.1}% · {} MB · dropped {}",
+                        snap.fps,
+                        snap.frame_time_ms,
+                        self.cpu_pct,
+                        self.ram_mb,
+                        snap.frames_dropped
                     );
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&footer_text)
+                                .small()
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(footer_text);
                 });
             });
 
@@ -515,39 +508,65 @@ impl CamGuardApp {
                             .inner_margin(egui::Margin::symmetric(14, 12))
                             .show(ui, |ui| {
                                 centered_column(ui, MAX_CONTENT_WIDTH, |ui| {
-                                    // Master Pause / Resume Button
-                                    let (btn_fill, btn_text_color, title, subtitle) =
-                                        if current_paused {
-                                            (
-                                                egui::Color32::from_rgb(146, 64, 14),
-                                                egui::Color32::from_rgb(254, 243, 199),
-                                                "PAUSED — Raw Passthrough",
-                                                "Click or press Ctrl+Shift+P to resume privacy protection",
-                                            )
-                                        } else {
-                                            (
-                                                egui::Color32::from_rgb(6, 95, 70),
-                                                egui::Color32::from_rgb(236, 253, 245),
-                                                "Protection Active",
-                                                "Hotkey: Ctrl+Shift+P to instant-pause",
-                                            )
-                                        };
+                                    // Compact Master Pause / Resume Row
+                                    let (btn_fill, btn_text_color, btn_label) = if current_paused {
+                                        (
+                                            egui::Color32::from_rgb(146, 64, 14),
+                                            egui::Color32::from_rgb(254, 243, 199),
+                                            "Paused · Resume",
+                                        )
+                                    } else {
+                                        (
+                                            egui::Color32::from_rgb(6, 95, 70),
+                                            egui::Color32::from_rgb(236, 253, 245),
+                                            "Protection Active",
+                                        )
+                                    };
 
-                                    let master_btn = egui::Button::new(
-                                        egui::RichText::new(title)
-                                            .strong()
-                                            .size(14.0)
-                                            .color(btn_text_color),
-                                    )
-                                    .fill(btn_fill)
-                                    .corner_radius(8.0)
-                                    .min_size(egui::vec2(ui.available_width(), 38.0));
+                                    let mut toggle_pause_clicked = false;
+                                    split_row(
+                                        ui,
+                                        32.0,
+                                        |ui| {
+                                            let master_btn = egui::Button::new(
+                                                egui::RichText::new(btn_label)
+                                                    .strong()
+                                                    .size(13.5)
+                                                    .color(btn_text_color),
+                                            )
+                                            .fill(btn_fill)
+                                            .corner_radius(6.0)
+                                            .min_size(egui::vec2(148.0, 28.0));
 
-                                    if ui
-                                        .add(master_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
+                                            if ui
+                                                .add(master_btn)
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                toggle_pause_clicked = true;
+                                            }
+                                        },
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Protection")
+                                                    .strong()
+                                                    .size(15.5)
+                                                    .color(egui::Color32::WHITE),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("Ctrl+Shift+P")
+                                                        .small()
+                                                        .color(egui::Color32::from_rgb(
+                                                            148, 163, 184,
+                                                        )),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+
+                                    if toggle_pause_clicked {
                                         let now_paused = self.runtime.toggle_pause();
                                         self.last_synced_paused = now_paused;
                                         self.config.paused = now_paused;
@@ -557,66 +576,64 @@ impl CamGuardApp {
                                         }
                                     }
 
-                                    ui.add_space(4.0);
-                                    let (sub_text, sub_color) = if no_camera_detected {
-                                        (
-                                            "No camera detected — connect a webcam and click Refresh.",
-                                            egui::Color32::from_rgb(245, 158, 11),
-                                        )
+                                    let warning_text = if no_camera_detected {
+                                        Some("No camera detected - connect a webcam and click Refresh.")
                                     } else if !snap.camera_connected && !is_initializing {
-                                        (
+                                        Some(
                                             snap.camera_note
                                                 .as_deref()
                                                 .unwrap_or(snap.source_label.as_str()),
-                                            egui::Color32::from_rgb(245, 158, 11),
-                                        )
-                                    } else if let Some(hk_note) = snap.hotkey_note.as_deref() {
-                                        (
-                                            hk_note,
-                                            if snap.hotkey_ok {
-                                                egui::Color32::from_rgb(148, 163, 184)
-                                            } else {
-                                                egui::Color32::from_rgb(251, 191, 36)
-                                            },
                                         )
                                     } else {
-                                        (subtitle, egui::Color32::from_rgb(148, 163, 184))
+                                        snap.hotkey_note.as_deref()
                                     };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(sub_text)
-                                                .small()
-                                                .color(sub_color),
-                                        )
-                                        .wrap(),
-                                    );
+                                    if let Some(warn) = warning_text {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(warn)
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(245, 158, 11)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
 
                                     ui.add_space(8.0);
 
-                                    // Performance Preset Card
+                                    // Performance Mode Card
                                     card_frame(ui, |ui| {
+                                        let card_w = ui.available_width();
                                         split_row(
                                             ui,
-                                            18.0,
+                                            22.0,
                                             |ui| {
                                                 let (iw, ih) = self.config.preset.inference_size();
+                                                let stride = self.config.preset.inference_stride();
+                                                let scan_text = if card_w < 340.0 {
+                                                    format!("1/{stride} frames · {iw}x{ih}")
+                                                } else {
+                                                    format!("AI scan: 1/{stride} frames · {iw}x{ih}")
+                                                };
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(format!(
-                                                            "1/{} frames · {iw}x{ih}",
-                                                            self.config.preset.inference_stride()
-                                                        ))
-                                                        .small()
-                                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                        egui::RichText::new(scan_text)
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(
+                                                                148, 163, 184,
+                                                            )),
                                                     )
                                                     .truncate(),
+                                                )
+                                                .on_hover_text(
+                                                    "Background AI detection frequency and downscaled model input resolution. Does not change your camera's output resolution.",
                                                 );
                                             },
                                             |ui| {
                                                 ui.label(
-                                                    egui::RichText::new("Preset")
+                                                    egui::RichText::new("Mode")
                                                         .strong()
-                                                        .size(12.5),
+                                                        .size(15.0),
                                                 );
                                             },
                                         );
@@ -625,7 +642,7 @@ impl CamGuardApp {
                                             let avail = ui.available_width().max(1.0);
                                             let spacing = ui.spacing().item_spacing.x;
                                             let btn_w =
-                                                ((avail - spacing * 2.0) / 3.0).floor().max(80.0);
+                                                ((avail - spacing * 2.0) / 3.0).floor().max(96.0);
                                             for preset in PerformancePreset::ALL {
                                                 let selected = self.config.preset == preset;
                                                 let (fill, stroke, text_col) = if selected {
@@ -649,14 +666,14 @@ impl CamGuardApp {
                                                 };
                                                 let btn = egui::Button::new(
                                                     egui::RichText::new(preset.label())
-                                                        .small()
+                                                        .size(13.0)
                                                         .strong()
                                                         .color(text_col),
                                                 )
                                                 .fill(fill)
                                                 .stroke(stroke)
                                                 .corner_radius(6.0)
-                                                .min_size(egui::vec2(btn_w, 28.0))
+                                                .min_size(egui::vec2(btn_w, 32.0))
                                                 .truncate();
                                                 if ui
                                                     .add(btn)
@@ -677,47 +694,27 @@ impl CamGuardApp {
 
                                     // Defense Modules Card
                                     card_frame(ui, |ui| {
-                                        let card_avail = ui.available_width();
-                                        split_row(
-                                            ui,
-                                            18.0,
-                                            |ui| {
-                                                if card_avail > 260.0 {
-                                                    ui.label(
-                                                        egui::RichText::new(
-                                                            "Filters activate in Phases 2–3",
-                                                        )
-                                                        .small()
-                                                        .color(egui::Color32::from_rgb(
-                                                            130, 145, 165,
-                                                        )),
-                                                    );
-                                                }
-                                            },
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Defense Modules")
-                                                        .strong()
-                                                        .size(12.5),
-                                                );
-                                            },
+                                        ui.label(
+                                            egui::RichText::new("Defense Modules")
+                                                .strong()
+                                                .size(15.0),
                                         );
 
                                         ui.add_space(6.0);
 
                                         split_row(
                                             ui,
-                                            18.0,
+                                            22.0,
                                             |ui| {
                                                 ui.allocate_ui_with_layout(
-                                                    egui::vec2(PRIORITY_COL_W, 18.0),
+                                                    egui::vec2(PRIORITY_COL_W, 22.0),
                                                     egui::Layout::centered_and_justified(
                                                         egui::Direction::LeftToRight,
                                                     ),
                                                     |ui| {
                                                         ui.label(
                                                             egui::RichText::new("Priority")
-                                                                .small()
+                                                                .size(13.0)
                                                                 .strong()
                                                                 .color(egui::Color32::from_rgb(
                                                                     148, 163, 184,
@@ -729,7 +726,7 @@ impl CamGuardApp {
                                             |ui| {
                                                 ui.label(
                                                     egui::RichText::new("Module")
-                                                        .small()
+                                                        .size(13.0)
                                                         .strong()
                                                         .color(egui::Color32::from_rgb(
                                                             148, 163, 184,
@@ -757,15 +754,10 @@ impl CamGuardApp {
                                             let was_enabled = setting.enabled;
                                             let mut row_enabled = was_enabled;
                                             let mut row_intensity = setting.intensity;
-                                            let hover_tip = format!(
-                                                "{} ({})",
-                                                id.description(),
-                                                id.phase_tag()
-                                            );
 
                                             split_row(
                                                 ui,
-                                                26.0,
+                                                30.0,
                                                 |ui| {
                                                     priority_selector(
                                                         ui,
@@ -781,42 +773,21 @@ impl CamGuardApp {
                                                     } else {
                                                         egui::Color32::from_rgb(130, 145, 165)
                                                     };
-                                                    let mut job = egui::text::LayoutJob::default();
-                                                    job.append(
-                                                        id.label(),
-                                                        0.0,
-                                                        egui::TextFormat {
-                                                            font_id: egui::FontId::proportional(
-                                                                13.0,
-                                                            ),
-                                                            color: label_color,
-                                                            ..Default::default()
-                                                        },
-                                                    );
-                                                    job.append(
-                                                        &format!("  {}", id.phase_tag()),
-                                                        0.0,
-                                                        egui::TextFormat {
-                                                            font_id: egui::FontId::proportional(
-                                                                10.5,
-                                                            ),
-                                                            color: egui::Color32::from_rgb(
-                                                                100, 116, 139,
-                                                            ),
-                                                            ..Default::default()
-                                                        },
-                                                    );
 
                                                     let lbl_resp = ui
                                                         .add(
-                                                            egui::Label::new(job)
-                                                                .truncate()
-                                                                .sense(egui::Sense::click()),
+                                                            egui::Label::new(
+                                                                egui::RichText::new(id.label())
+                                                                    .size(14.5)
+                                                                    .color(label_color),
+                                                            )
+                                                            .truncate()
+                                                            .sense(egui::Sense::click()),
                                                         )
                                                         .on_hover_cursor(
                                                             egui::CursorIcon::PointingHand,
                                                         )
-                                                        .on_hover_text(&hover_tip);
+                                                        .on_hover_text(id.description());
                                                     if lbl_resp.clicked() {
                                                         row_enabled = !row_enabled;
                                                     }
@@ -836,7 +807,7 @@ impl CamGuardApp {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(
-                                                    "Note: More priority = more resources (1 = lowest, 3 = highest).",
+                                                    "Note: More priority = more resources",
                                                 )
                                                 .small()
                                                 .color(egui::Color32::from_rgb(130, 145, 165)),
@@ -859,14 +830,14 @@ impl CamGuardApp {
                                         ui.label(
                                             egui::RichText::new("Devices")
                                                 .strong()
-                                                .size(12.5),
+                                                .size(15.0),
                                         );
                                         ui.add_space(6.0);
 
                                         let mut refresh_clicked = false;
                                         split_row(
                                             ui,
-                                            24.0,
+                                            28.0,
                                             |ui| {
                                                 refresh_clicked =
                                                     ui.small_button("Refresh").clicked();
@@ -1004,10 +975,10 @@ impl CamGuardApp {
                                         };
                                         let card_w = ui.available_width();
 
-                                        if card_w >= 520.0 {
+                                        if card_w >= 560.0 {
                                             split_row(
                                                 ui,
-                                                24.0,
+                                                28.0,
                                                 |ui| {
                                                     if ui.small_button("Retry").clicked() {
                                                         #[cfg(target_os = "windows")]
@@ -1066,7 +1037,7 @@ impl CamGuardApp {
                                         } else {
                                             split_row(
                                                 ui,
-                                                24.0,
+                                                28.0,
                                                 |ui| {
                                                     let lbl = ui
                                                         .add(
@@ -1151,7 +1122,7 @@ impl CamGuardApp {
                                         let mut toggle_preview_clicked = false;
                                         split_row(
                                             ui,
-                                            22.0,
+                                            28.0,
                                             |ui| {
                                                 if preview_was_open {
                                                     let lbl = ui
@@ -1175,17 +1146,17 @@ impl CamGuardApp {
                                             },
                                             |ui| {
                                                 let toggle_label = if preview_was_open {
-                                                    "▼ Live Preview"
-                                                } else if card_w < 260.0 {
-                                                    "▶ Live Preview"
+                                                    "- Live Preview"
+                                                } else if card_w < 340.0 {
+                                                    "+ Live Preview"
                                                 } else {
-                                                    "▶ Live Preview (collapsed to save CPU)"
+                                                    "+ Live Preview (collapsed to save CPU)"
                                                 };
                                                 let btn = egui::Button::selectable(
                                                     preview_was_open,
                                                     egui::RichText::new(toggle_label)
                                                         .strong()
-                                                        .size(12.5),
+                                                        .size(15.0),
                                                 )
                                                 .truncate();
                                                 if ui
@@ -1226,6 +1197,7 @@ impl CamGuardApp {
                                                 egui::Color32::from_rgb(12, 16, 22),
                                             );
 
+                                            let mut preview_draw_rect: Option<egui::Rect> = None;
                                             if snap.camera_connected {
                                                 if let Some(tex) = &self.preview_texture {
                                                     let [tw, th] = tex.size();
@@ -1241,6 +1213,7 @@ impl CamGuardApp {
                                                     };
                                                     let draw_rect =
                                                         fit_aspect_rect(rect, src_w, src_h);
+                                                    preview_draw_rect = Some(draw_rect);
                                                     ui.painter().image(
                                                         tex.id(),
                                                         draw_rect,
@@ -1255,7 +1228,7 @@ impl CamGuardApp {
                                                         rect.center(),
                                                         egui::Align2::CENTER_CENTER,
                                                         "Waiting for frame...",
-                                                        egui::FontId::proportional(12.5),
+                                                        egui::FontId::proportional(14.5),
                                                         egui::Color32::from_rgb(148, 163, 184),
                                                     );
                                                 }
@@ -1264,7 +1237,7 @@ impl CamGuardApp {
                                                     rect.center(),
                                                     egui::Align2::CENTER_CENTER,
                                                     "Initializing camera...",
-                                                    egui::FontId::proportional(12.5),
+                                                    egui::FontId::proportional(14.5),
                                                     egui::Color32::from_rgb(148, 163, 184),
                                                 );
                                             } else {
@@ -1279,13 +1252,13 @@ impl CamGuardApp {
                                                 let wrap_w = (rect.width() - 24.0).max(40.0);
                                                 let title_galley = msg_painter.layout(
                                                     title_text.to_owned(),
-                                                    egui::FontId::proportional(13.5),
+                                                    egui::FontId::proportional(16.0),
                                                     egui::Color32::from_rgb(245, 158, 11),
                                                     wrap_w,
                                                 );
                                                 let sub_galley = msg_painter.layout(
                                                     "Connect a webcam and click Refresh".to_owned(),
-                                                    egui::FontId::proportional(11.5),
+                                                    egui::FontId::proportional(13.5),
                                                     egui::Color32::from_rgb(148, 163, 184),
                                                     wrap_w,
                                                 );
@@ -1314,6 +1287,103 @@ impl CamGuardApp {
                                             }
 
                                             if self.config.ui.debug_overlay {
+                                                let rois = self.runtime.latest_rois();
+                                                if let Some(draw_rect) = preview_draw_rect {
+                                                    let roi_painter =
+                                                        ui.painter().with_clip_rect(draw_rect);
+                                                    for roi in &rois.rois {
+                                                        let box_rect = egui::Rect::from_min_size(
+                                                            egui::pos2(
+                                                                draw_rect.left()
+                                                                    + roi.rect.x
+                                                                        * draw_rect.width(),
+                                                                draw_rect.top()
+                                                                    + roi.rect.y
+                                                                        * draw_rect.height(),
+                                                            ),
+                                                            egui::vec2(
+                                                                roi.rect.w * draw_rect.width(),
+                                                                roi.rect.h * draw_rect.height(),
+                                                            ),
+                                                        );
+                                                        let (color, tag) = match roi.kind {
+                                                            RoiKind::Glasses => (
+                                                                egui::Color32::from_rgb(
+                                                                    34, 211, 238,
+                                                                ),
+                                                                "Glasses",
+                                                            ),
+                                                            RoiKind::LeftEye => (
+                                                                egui::Color32::from_rgb(
+                                                                    16, 185, 129,
+                                                                ),
+                                                                "L Eye",
+                                                            ),
+                                                            RoiKind::RightEye => (
+                                                                egui::Color32::from_rgb(
+                                                                    16, 185, 129,
+                                                                ),
+                                                                "R Eye",
+                                                            ),
+                                                            RoiKind::Mouth => (
+                                                                egui::Color32::from_rgb(
+                                                                    245, 158, 11,
+                                                                ),
+                                                                "Mouth",
+                                                            ),
+                                                            RoiKind::Hand => (
+                                                                egui::Color32::from_rgb(
+                                                                    168, 85, 247,
+                                                                ),
+                                                                "Hand",
+                                                            ),
+                                                            RoiKind::Keyboard => (
+                                                                egui::Color32::from_rgb(
+                                                                    168, 85, 247,
+                                                                ),
+                                                                "Keyboard",
+                                                            ),
+                                                            RoiKind::PenTip => (
+                                                                egui::Color32::from_rgb(
+                                                                    236, 72, 153,
+                                                                ),
+                                                                "Pen",
+                                                            ),
+                                                            RoiKind::TextBlock => (
+                                                                egui::Color32::from_rgb(
+                                                                    248, 113, 113,
+                                                                ),
+                                                                "Text",
+                                                            ),
+                                                            RoiKind::Screen => (
+                                                                egui::Color32::from_rgb(
+                                                                    96, 165, 250,
+                                                                ),
+                                                                "Screen",
+                                                            ),
+                                                            RoiKind::Whiteboard => (
+                                                                egui::Color32::from_rgb(
+                                                                    96, 165, 250,
+                                                                ),
+                                                                "Board",
+                                                            ),
+                                                        };
+                                                        roi_painter.rect_stroke(
+                                                            box_rect,
+                                                            2.0,
+                                                            egui::Stroke::new(1.5, color),
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                        roi_painter.text(
+                                                            box_rect.min + egui::vec2(2.0, -2.0),
+                                                            egui::Align2::LEFT_BOTTOM,
+                                                            tag,
+                                                            egui::FontId::monospace(10.5),
+                                                            color,
+                                                        );
+                                                    }
+                                                }
+
                                                 let state_tag =
                                                     if !snap.camera_connected && !is_initializing {
                                                         "NO CAMERA"
@@ -1322,14 +1392,20 @@ impl CamGuardApp {
                                                     } else {
                                                         "ACTIVE"
                                                     };
+                                                let ml_suffix = if snap.ml_status.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!(" | {}", snap.ml_status)
+                                                };
                                                 let hud_text = format!(
-                                                    "{state_tag} | {}x{} | {:.1} FPS ({:.2} ms) | CPU {:.1}% | RAM {} MB | ROIs: 0 (Phase 2+)",
+                                                    "{state_tag} | {}x{} | {:.1} FPS ({:.2} ms) | CPU {:.1}% | RAM {} MB | ROIs: {}{ml_suffix}",
                                                     snap.width,
                                                     snap.height,
                                                     snap.fps,
                                                     snap.frame_time_ms,
                                                     self.cpu_pct,
                                                     self.ram_mb,
+                                                    rois.rois.len(),
                                                 );
                                                 let max_hud = rect.shrink(6.0);
                                                 if max_hud.width() > 24.0 && max_hud.height() > 16.0
@@ -1337,7 +1413,7 @@ impl CamGuardApp {
                                                     let wrap_w = (max_hud.width() - 16.0).max(20.0);
                                                     let hud_galley = ui.painter().layout(
                                                         hud_text,
-                                                        egui::FontId::monospace(10.5),
+                                                        egui::FontId::monospace(12.5),
                                                         egui::Color32::from_rgb(167, 243, 208),
                                                         wrap_w,
                                                     );
@@ -1455,7 +1531,7 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
 }
 
 fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let desired_size = egui::vec2(34.0, 18.0);
+    let desired_size = egui::vec2(36.0, 20.0);
     let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
     if response.clicked() {
         *on = !*on;
@@ -1505,24 +1581,44 @@ fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 fn priority_selector(ui: &mut egui::Ui, intensity: &mut Intensity, module_enabled: bool) -> bool {
     let mut changed = false;
     ui.allocate_ui_with_layout(
-        egui::vec2(PRIORITY_COL_W, 22.0),
+        egui::vec2(PRIORITY_COL_W, 26.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             for lvl in Intensity::ALL {
                 let active = *intensity == lvl;
-                let (fill, stroke, text_col) = match (active, module_enabled) {
-                    (true, true) => (
+                let (fill, stroke, text_col) = match (active, module_enabled, lvl) {
+                    (true, true, Intensity::Low) => (
                         egui::Color32::from_rgb(16, 185, 129),
                         egui::Stroke::new(1.0, egui::Color32::from_rgb(52, 211, 153)),
                         egui::Color32::from_rgb(10, 20, 16),
                     ),
-                    (true, false) => (
+                    (true, true, Intensity::Medium) => (
+                        egui::Color32::from_rgb(234, 179, 8),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(250, 204, 21)),
+                        egui::Color32::from_rgb(24, 18, 4),
+                    ),
+                    (true, true, Intensity::High) => (
+                        egui::Color32::from_rgb(239, 68, 68),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(248, 113, 113)),
+                        egui::Color32::from_rgb(254, 242, 242),
+                    ),
+                    (true, false, Intensity::Low) => (
                         egui::Color32::from_rgb(20, 83, 65),
                         egui::Stroke::new(1.0, egui::Color32::from_rgb(40, 110, 88)),
                         egui::Color32::from_rgb(180, 210, 198),
                     ),
-                    (false, _) => (
+                    (true, false, Intensity::Medium) => (
+                        egui::Color32::from_rgb(113, 86, 12),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(145, 114, 24)),
+                        egui::Color32::from_rgb(235, 220, 170),
+                    ),
+                    (true, false, Intensity::High) => (
+                        egui::Color32::from_rgb(127, 29, 29),
+                        egui::Stroke::new(1.0, egui::Color32::from_rgb(160, 50, 50)),
+                        egui::Color32::from_rgb(235, 190, 190),
+                    ),
+                    (false, _, _) => (
                         egui::Color32::from_rgb(31, 41, 55),
                         egui::Stroke::new(1.0, egui::Color32::from_rgb(51, 65, 85)),
                         egui::Color32::from_rgb(148, 163, 184),
@@ -1531,14 +1627,14 @@ fn priority_selector(ui: &mut egui::Ui, intensity: &mut Intensity, module_enable
 
                 let btn = egui::Button::new(
                     egui::RichText::new(lvl.priority_label())
-                        .small()
+                        .size(13.5)
                         .strong()
                         .color(text_col),
                 )
                 .fill(fill)
                 .stroke(stroke)
                 .corner_radius(4.0)
-                .min_size(egui::vec2(26.0, 20.0));
+                .min_size(egui::vec2(29.0, 24.0));
 
                 if ui
                     .add(btn)
@@ -1731,6 +1827,23 @@ fn apply_dark_theme(ctx: &egui::Context) {
     visuals.selection.bg_fill = egui::Color32::from_rgb(16, 185, 129);
     visuals.selection.stroke = egui::Stroke::new(1.0, egui::Color32::from_rgb(236, 253, 245));
     ctx.set_visuals(visuals);
+    ctx.style_mut(|style| {
+        style
+            .text_styles
+            .insert(egui::TextStyle::Small, egui::FontId::proportional(12.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Body, egui::FontId::proportional(14.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, egui::FontId::proportional(14.0));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.5));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Heading, egui::FontId::proportional(20.0));
+    });
 }
 
 #[cfg(test)]

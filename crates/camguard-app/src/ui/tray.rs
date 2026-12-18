@@ -44,9 +44,9 @@ mod platform {
 
             let tray_ic = icon::tray_icon(initial_paused).map_err(|e| e.to_string())?;
             let tooltip = if initial_paused {
-                "CamGuard — PAUSED (Raw Passthrough)"
+                "CamGuard - PAUSED (Raw Passthrough)"
             } else {
-                "CamGuard — Protection Active"
+                "CamGuard - Protection Active"
             };
 
             let tray = TrayIconBuilder::new()
@@ -75,9 +75,9 @@ mod platform {
                 let _ = self.tray.set_icon(Some(ic));
             }
             let tooltip = if paused {
-                "CamGuard — PAUSED (Raw Passthrough)"
+                "CamGuard - PAUSED (Raw Passthrough)"
             } else {
-                "CamGuard — Protection Active"
+                "CamGuard - Protection Active"
             };
             let _ = self.tray.set_tooltip(Some(tooltip));
             let label = if paused {

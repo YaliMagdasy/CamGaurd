@@ -73,7 +73,7 @@ fn parse_args() -> Result<CliArgs> {
 
 fn print_help() {
     println!(
-        "CamGuard v{} — Real-Time Anti-Side-Channel Privacy Virtual Camera\n\n\
+        "CamGuard v{} - Real-Time Anti-Side-Channel Privacy Virtual Camera\n\n\
          USAGE:\n\
          \tcamguard [OPTIONS]\n\n\
          OPTIONS:\n\
@@ -148,8 +148,8 @@ fn main() -> Result<()> {
     }
 
     let viewport = egui::ViewportBuilder::default()
-        .with_title("CamGuard — Privacy Virtual Camera")
-        .with_inner_size([480.0, 680.0])
+        .with_title("CamGuard - Privacy Virtual Camera")
+        .with_inner_size([500.0, 720.0])
         .with_min_inner_size([380.0, 420.0])
         .with_icon(icon::window_icon_data());
 

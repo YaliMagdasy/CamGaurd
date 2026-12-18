@@ -77,14 +77,14 @@ pub fn open_output_sink(
                 }
             }
             Err(err) => {
-                let hint = format!("CamGuard Virtual Camera unavailable ({err}) — preview-only mode");
+                let hint = format!("CamGuard Virtual Camera unavailable ({err}) - preview-only mode");
                 tracing::warn!("{hint}");
                 return (Box::new(null_sink::NullSink), Some(hint));
             }
         }
 
         let hint =
-            "CamGuard Virtual Camera not installed — click 'Install Driver' below (no OBS needed)"
+            "CamGuard Virtual Camera not installed - click 'Install Driver' below (no OBS needed)"
                 .to_owned();
         tracing::warn!("{hint}");
         (Box::new(null_sink::NullSink), Some(hint))
