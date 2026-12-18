@@ -23,11 +23,11 @@ pub enum DefenseId {
 impl DefenseId {
     pub const ALL: [DefenseId; 6] = [
         DefenseId::Reflection,
-        DefenseId::EyeGaze,
-        DefenseId::HandsKeyboard,
-        DefenseId::TextPen,
-        DefenseId::LipReading,
         DefenseId::Screens,
+        DefenseId::TextPen,
+        DefenseId::HandsKeyboard,
+        DefenseId::LipReading,
+        DefenseId::EyeGaze,
     ];
 
     pub fn label(self) -> &'static str {
@@ -63,7 +63,7 @@ impl DefenseId {
                 "Mask detected text blocks, paper sheets, and pen-tip motion."
             }
             DefenseId::LipReading => {
-                "Downsample mouth ROI to 3-5 FPS to disrupt silent AVSR lip-reading."
+                "Apply brief, periodic mouth blur when talking to disrupt silent lip-reading."
             }
             DefenseId::Screens => {
                 "Selectively blur background monitors, laptops, phones, and whiteboards."
@@ -79,6 +79,9 @@ pub trait DefenseModule: Send {
     fn is_implemented(&self) -> bool {
         false
     }
+
+    /// Reset any internal temporal state (called when paused or disabled).
+    fn reset(&mut self) {}
 
     fn apply(
         &mut self,
