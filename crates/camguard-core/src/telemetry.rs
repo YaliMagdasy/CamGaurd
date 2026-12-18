@@ -12,6 +12,7 @@ struct StatusStrings {
     sink_hint: Option<String>,
     hotkey_ok: bool,
     hotkey_note: Option<String>,
+    ml_status: String,
 }
 
 impl Default for StatusStrings {
@@ -25,6 +26,7 @@ impl Default for StatusStrings {
             sink_hint: None,
             hotkey_ok: true,
             hotkey_note: None,
+            ml_status: String::new(),
         }
     }
 }
@@ -49,6 +51,7 @@ pub struct TelemetrySnapshot {
     pub sink_hint: Option<String>,
     pub hotkey_ok: bool,
     pub hotkey_note: Option<String>,
+    pub ml_status: String,
 }
 
 /// Thread-safe runtime telemetry shared between Thread 1 and the UI thread.
@@ -128,6 +131,10 @@ impl SharedTelemetry {
         s.hotkey_note = note;
     }
 
+    pub fn set_ml_status(&self, status: impl Into<String>) {
+        self.strings.lock().ml_status = status.into();
+    }
+
     pub fn snapshot(&self) -> TelemetrySnapshot {
         let s = self.strings.lock().clone();
         TelemetrySnapshot {
@@ -148,6 +155,7 @@ impl SharedTelemetry {
             sink_hint: s.sink_hint,
             hotkey_ok: s.hotkey_ok,
             hotkey_note: s.hotkey_note,
+            ml_status: s.ml_status,
         }
     }
 }

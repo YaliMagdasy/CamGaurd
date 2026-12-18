@@ -29,9 +29,9 @@ impl Intensity {
 
     pub fn priority_tooltip(self) -> &'static str {
         match self {
-            Intensity::Low => "Priority 1 (lowest — fewer resources)",
+            Intensity::Low => "Priority 1 (lowest - fewer resources)",
             Intensity::Medium => "Priority 2 (balanced)",
-            Intensity::High => "Priority 3 (highest — more resources)",
+            Intensity::High => "Priority 3 (highest - more resources)",
         }
     }
 }

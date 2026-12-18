@@ -83,6 +83,14 @@ impl RoiScratchpad {
         }
     }
 
+    /// Ensure the scratchpad has at least `len` bytes and return a mutable slice of length `len`.
+    pub fn ensure_len(&mut self, len: usize) -> &mut [u8] {
+        if self.buf.len() < len {
+            self.buf.resize(len, 0);
+        }
+        &mut self.buf[..len]
+    }
+
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         &mut self.buf
     }
